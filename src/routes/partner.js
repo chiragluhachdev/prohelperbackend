@@ -1,4 +1,5 @@
 import { Router } from 'express';
+
 import { User, ReferralEntry, RedemptionRequest, Task } from '../models/index.js';
 import { ROLES } from '../config.js';
 import { authenticate, requireRole } from '../lib/auth.js';
@@ -27,8 +28,10 @@ router.put(
     if (!name) throw badRequest('Name is required.', 'MISSING_NAME');
     
     req.user.name = name;
+    // A partner needs nothing more than a name: sign-up is finished.
+    req.user.signupComplete = true;
     await req.user.save();
-    
+
     res.json({ success: true, user: publicUser(req.user) });
   })
 );

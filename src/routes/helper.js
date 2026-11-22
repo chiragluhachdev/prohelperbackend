@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
+import { markSignupComplete } from '../lib/signup.js';
 import {
   HelperDocument, HelperProfile, JobRequest, LedgerEntry,
   Rating, Service, Task, TaskEvent, User,
@@ -357,6 +358,8 @@ router.post(
     req.profile.submittedAt = new Date();
     req.profile.rejectionReason = '';
     await req.profile.save();
+    // Submitting the application is what makes the account real (see lib/signup.js).
+    await markSignupComplete(req.user._id);
 
     await notify(req.user._id, 'KYC_SUBMITTED', 'Profile submitted',
       'Our team is reviewing your details. You will be notified once approved.');

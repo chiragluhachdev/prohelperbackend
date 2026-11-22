@@ -6,6 +6,7 @@ import { issueOtp, verifyOtp } from '../lib/otp.js';
 import { signToken, verifyPassword, authenticate } from '../lib/auth.js';
 import { wrap, badRequest, conflict, unauthorized, forbidden, accountBlocked } from '../lib/http.js';
 import { notify } from '../lib/notify.js';
+import { COMPLETE, discardDraftAccount } from '../lib/signup.js';
 
 const router = Router();
 
@@ -42,7 +43,9 @@ router.post(
 
     await verifyOtp(phone, code);
 
-    const accounts = await User.find({ phone, role: { $in: [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER] } })
+    // A sign-up someone abandoned half-way is not an account yet: it is not
+    // offered here, and picking that role again simply carries on with it.
+    const accounts = await User.find({ phone, role: { $in: [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER] }, ...COMPLETE })
       .select('role name status')
       .lean();
 
@@ -87,13 +90,14 @@ router.post(
        * second one. (A partner may later start booking or working; the code
        * and its money follow them — see lib/referral.js.)
        */
-      if (role === ROLES.PARTNER && (await User.exists({ phone, role: { $in: [ROLES.CUSTOMER, ROLES.HELPER] } }))) {
+      if (role === ROLES.PARTNER && (await User.exists({ phone, role: { $in: [ROLES.CUSTOMER, ROLES.HELPER] }, ...COMPLETE }))) {
         throw conflict(
           'This number already has a Pro Helper account, so it cannot also be a referral partner. Your referral code is on the Refer & Earn screen.',
           'PARTNER_NOT_ALLOWED',
         );
       }
-      user = await User.create({ phone, role, name: '' });
+      // A draft until the role's details are filled in (see lib/signup.js).
+      user = await User.create({ phone, role, name: '', signupComplete: false });
       isNew = true;
       if (role === ROLES.HELPER) {
         await HelperProfile.create({ userId: user._id, approvalStatus: HELPER_APPROVAL.DRAFT });
@@ -108,6 +112,24 @@ router.post(
     await user.save();
 
     res.json({ token: signToken(user), isNew, user: publicUser(user) });
+  }),
+);
+
+/**
+ * POST /api/auth/signup/cancel — the person backed out of sign-up (or the app
+ * was closed before they finished). Their draft account and anything it
+ * collected is removed, so it never shows up anywhere. A finished account is
+ * refused: leaving one is "sign out", not this.
+ */
+router.post(
+  '/signup/cancel',
+  authenticate,
+  wrap(async (req, res) => {
+    if (req.user.signupComplete !== false) {
+      throw conflict('This account is already set up — sign out instead.', 'SIGNUP_COMPLETE');
+    }
+    await discardDraftAccount(req.user._id);
+    res.json({ ok: true });
   }),
 );
 
@@ -261,6 +283,8 @@ export function publicUser(user) {
     photoUrl: user.photoUrl,
     status: user.status,
     createdAt: user.createdAt,
+    // false while sign-up is still being filled in
+    signupComplete: user.signupComplete !== false,
   };
 }
 

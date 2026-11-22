@@ -42,6 +42,15 @@ const userSchema = new mongoose.Schema(
 
     lastLoginAt: { type: Date },
 
+    /*
+     * False from the moment someone picks a role until they have filled in
+     * what that role needs (partner: a name; customer: a name and an address;
+     * helper: a submitted application). Until then the account is invisible
+     * to the admin, blocks nothing, and can be thrown away. Defaults to true
+     * so admins and admin-created partners are complete from the start.
+     */
+    signupComplete: { type: Boolean, default: true, index: true },
+
     /** Six characters, handed out once and never reused — see lib/referral.js. */
     referralCode: { type: String, uppercase: true, trim: true },
     /** Who referred this account, set once at sign-up and never changed. */

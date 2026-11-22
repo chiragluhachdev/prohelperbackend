@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { Address, HelperProfile, Payment, Rating, Service, Task, TaskEvent } from '../models/index.js';
+import { checkCustomerSignup } from '../lib/signup.js';
+import { Address, HelperProfile, Payment, Rating, Service, Task, TaskEvent, User } from '../models/index.js';
 import { ROLES, TASK_STATUS } from '../config.js';
 import { authenticate, requireRole } from '../lib/auth.js';
 import { wrap, badRequest, notFound, conflict } from '../lib/http.js';
@@ -37,6 +38,8 @@ router.patch(
     }
     if (email !== undefined) req.user.email = String(email).trim().toLowerCase() || undefined;
     await req.user.save();
+    await checkCustomerSignup(req.user);
+    req.user.signupComplete = (await User.findById(req.user._id).select('signupComplete').lean())?.signupComplete;
     res.json({ user: publicUser(req.user) });
   }),
 );
@@ -151,6 +154,8 @@ router.post(
       formatted,
       isDefault,
     });
+    // A name and an address: the customer's sign-up is finished.
+    await checkCustomerSignup(req.user);
     res.status(201).json({ address });
   }),
 );

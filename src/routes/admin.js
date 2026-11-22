@@ -23,6 +23,8 @@ import { DUES_MATCH, PAYOUT_MATCH, PAYOUT_STAGES, SIGNED_DUES, helperEarnings, o
 import { publicPayment } from '../lib/payments.js';
 import { allLocalities, fallbackText, invalidateLocalities, localityPrice } from '../lib/localities.js';
 import { ensureReferralCode, personAccountIds, referralBalance } from '../lib/referral.js';
+// Sign-ups still being filled in are not accounts yet: lists and counts skip them.
+import { COMPLETE } from '../lib/signup.js';
 
 const router = Router();
 router.use(authenticate, requireAdmin);
@@ -121,8 +123,8 @@ router.get(
       blockedAccounts, revenueAgg, commissionAgg, recentTasks, pendingHelpers,
       trendAgg, overdueTasks, openComplaints,
     ] = await Promise.all([
-      User.countDocuments({ role: ROLES.CUSTOMER }),
-      User.countDocuments({ role: ROLES.HELPER }),
+      User.countDocuments({ role: ROLES.CUSTOMER, ...COMPLETE }),
+      User.countDocuments({ role: ROLES.HELPER, ...COMPLETE }),
       HelperProfile.countDocuments({ approvalStatus: HELPER_APPROVAL.PENDING_VERIFICATION }),
       HelperProfile.countDocuments({ approvalStatus: HELPER_APPROVAL.APPROVED }),
       HelperProfile.countDocuments({ approvalStatus: HELPER_APPROVAL.APPROVED, isOnline: true }),
@@ -273,7 +275,7 @@ router.get(
   '/helpers',
   wrap(async (req, res) => {
     const { status, q, online, account, kyc, service, society, sort = 'newest' } = req.query;
-    const userFilter = { role: ROLES.HELPER, ...search(q, ['name', 'phone']), ...dateRange(req.query, 'createdAt') };
+    const userFilter = { role: ROLES.HELPER, ...COMPLETE, ...search(q, ['name', 'phone']), ...dateRange(req.query, 'createdAt') };
     if (account === 'active' || account === 'blocked') userFilter.status = account;
     const users = await User.find(userFilter).sort({ createdAt: -1 }).limit(5000).lean();
 
@@ -489,7 +491,7 @@ router.get(
   wrap(async (req, res) => {
     const { status, has, sort = 'newest' } = req.query;
     const users = await User.find({
-      role: ROLES.CUSTOMER, ...search(req.query.q, ['name', 'phone']), ...dateRange(req.query, 'createdAt'),
+      role: ROLES.CUSTOMER, ...COMPLETE, ...search(req.query.q, ['name', 'phone']), ...dateRange(req.query, 'createdAt'),
     })
       .sort({ createdAt: -1 })
       .limit(5000)
@@ -2410,7 +2412,7 @@ router.get(
 router.get(
   '/partners',
   wrap(async (req, res) => {
-    const filter = { role: ROLES.PARTNER };
+    const filter = { role: ROLES.PARTNER, ...COMPLETE };
     if (req.query.q) filter.$or = search(req.query.q, ['name', 'phone']).$or;
     if (req.query.status) filter.status = req.query.status;
     
@@ -2435,7 +2437,7 @@ router.post(
     if (!name) throw badRequest('Name is required.');
 
     // One number is one person with one referral code — a customer or helper is not made a partner too.
-    const existing = await User.findOne({ phone: cleanPhone, role: { $in: [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER] } })
+    const existing = await User.findOne({ phone: cleanPhone, role: { $in: [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER] }, ...COMPLETE })
       .select('role name').lean();
     if (existing) {
       throw conflict(
@@ -2446,7 +2448,14 @@ router.post(
       );
     }
 
-    const created = await User.create({ phone: cleanPhone, name: String(name).trim(), role: ROLES.PARTNER });
+    // Someone may have started signing up as a partner in the app and stopped
+    // half-way: finish that account with the admin's details rather than refuse.
+    const created =
+      (await User.findOneAndUpdate(
+        { phone: cleanPhone, role: ROLES.PARTNER, signupComplete: false },
+        { $set: { name: String(name).trim(), signupComplete: true } },
+        { new: true },
+      )) || (await User.create({ phone: cleanPhone, name: String(name).trim(), role: ROLES.PARTNER }));
     // Handed out now, so the admin can give it to the partner straight away.
     await ensureReferralCode(created);
     const partner = await User.findById(created._id).lean();
