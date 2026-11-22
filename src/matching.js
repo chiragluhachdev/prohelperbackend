@@ -140,7 +140,7 @@ export async function startSearch(taskId, actorId) {
     set: searchFields(booking, settings),
     actorType: 'customer',
     actorId,
-    reason: 'Booking confirmed',
+    reason: 'Looking for a helper',
   });
   if (task) {
     await logSearchStarted(task, settings, 'Search started');

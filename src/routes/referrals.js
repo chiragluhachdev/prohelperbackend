@@ -6,7 +6,7 @@ import { wrap, forbidden } from '../lib/http.js';
 import { getSettings } from '../lib/settings.js';
 import { helperDues } from '../lib/wallet.js';
 import {
-  applyReferral, checkReferralCode, ensureReferralCode, maxBookingPercent, referralBalance,
+  applyReferral, checkReferralCode, ensureReferralCode, maxBookingPercent, personAccountIds, personAccounts, referralBalance,
   REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, rewardFor, settleDuesFromReferral, welcomeFor,
 } from '../lib/referral.js';
 
@@ -31,9 +31,12 @@ router.get(
   '/',
   wrap(async (req, res) => {
     const settings = await getSettings();
+    // One person, one code and one balance, whichever role they opened this in.
+    const ids = await personAccountIds(req.user);
+    const accounts = await personAccounts(req.user);
     const [code, rows, balance] = await Promise.all([
       ensureReferralCode(req.user),
-      ReferralEntry.find({ userId: req.user._id })
+      ReferralEntry.find({ userId: { $in: ids } })
         .populate('counterpartyId', 'name')
         .populate('taskId', 'code')
         .sort({ createdAt: -1 })
@@ -78,8 +81,8 @@ router.get(
         name: firstName(r.counterpartyId?.name),
         taskCode: r.taskId?.code || '',
       })),
-      canApply: Boolean(settings.referral_enabled) && !req.user.referredBy && withinWindow,
-      referred: Boolean(req.user.referredBy),
+      canApply: Boolean(settings.referral_enabled) && !accounts.some((a) => a.referredBy) && withinWindow,
+      referred: accounts.some((a) => a.referredBy),
       owedToPlatform: req.user.role === ROLES.HELPER ? await helperDues(req.user._id) : undefined,
     });
   }),

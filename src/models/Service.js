@@ -37,7 +37,10 @@ const serviceSchema = new mongoose.Schema(
   {
     code: { type: String, required: true, unique: true, index: true },
     name: { type: String, required: true },
-    category: { type: String, default: 'Household' },
+    /** The name of one of the admin's Categories — what the app groups it under. */
+    category: { type: String, default: 'Household', index: true },
+    /** Extra words a customer might search for it by ("maid", "bai", "car wash"). */
+    keywords: { type: [String], default: [] },
     description: { type: String, default: '' },
     icon: { type: String, default: '🧹' },
     basePrice: { type: Number, required: true },

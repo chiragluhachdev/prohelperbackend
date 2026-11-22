@@ -377,7 +377,7 @@ console.log('\n8b. Referrals');
 const r2 = (n) => Math.round(n * 100) / 100;
 
 const custRef = await api('/api/referrals', { token: customerToken });
-ok('every account has a 6-character referral code', /^[A-Z2-9]{6}$/.test(String(custRef.code)), String(custRef.code));
+ok('a referral code is name letters + a running number (HIM001)', /^[A-Z]{3}\d{3,}$/.test(String(custRef.code)), String(custRef.code));
 ok('and it never changes', (await api('/api/referrals', { token: customerToken })).code === custRef.code);
 
 const helperRef = await api('/api/referrals', { token: winnerToken });
@@ -408,6 +408,21 @@ ok('and the person whose code it was is not paid either',
 const appliedTwice = await api('/api/referrals/apply', { method: 'POST', token: friendToken, body: { code: custRef.code } });
 ok('a code can only ever be used once per account', appliedTwice.error?.code === 'REFERRAL_ALREADY_APPLIED',
   JSON.stringify(appliedTwice.error));
+
+// One number is one person with one code: no partner account on a number that already books or works.
+const partnerVerify = await api('/api/auth/otp/verify', { method: 'POST', body: { phone: PHONE.customer, code: '123456' } });
+ok('an existing customer is not offered the partner role', partnerVerify.canBePartner === false, String(partnerVerify.canBePartner));
+const partnerSession = await api('/api/auth/session', {
+  method: 'POST', body: { verificationToken: partnerVerify.verificationToken, role: 'partner' },
+});
+ok('and cannot open a partner account', partnerSession.error?.code === 'PARTNER_NOT_ALLOWED', JSON.stringify(partnerSession.error));
+const adminPartner = await api('/api/admin/partners', {
+  method: 'POST', token: adminToken, body: { name: 'Gate Guard', phone: PHONE.customer },
+});
+ok('nor can the admin make that number a partner', adminPartner.error?.code === 'PHONE_IN_USE', JSON.stringify(adminPartner.error));
+const custAsHelper = await login(PHONE.customer, 'helper');
+ok('the same person in another role keeps the same code',
+  (await api('/api/referrals', { token: custAsHelper })).code === custRef.code);
 
 // The qualifying event: the referred customer's first booking, done properly.
 await api('/api/customer/profile', { method: 'PATCH', token: friendToken, body: { name: 'Rahul Friend' } });

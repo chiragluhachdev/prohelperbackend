@@ -5,7 +5,7 @@ import { authenticate, requireRole } from '../lib/auth.js';
 import { wrap, badRequest, conflict } from '../lib/http.js';
 import { getSettings } from '../lib/settings.js';
 import {
-  ensureReferralCode, REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, referralBalance, rewardFor,
+  ensureReferralCode, personAccountIds, REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, referralBalance, rewardFor,
 } from '../lib/referral.js';
 import { newTxnId } from '../lib/ledger.js';
 import { upload, uploadBuffer } from '../lib/cloudinary.js';
@@ -61,9 +61,11 @@ router.get(
   wrap(async (req, res) => {
     const settings = await getSettings();
     const code = await ensureReferralCode(req.user);
+    // The code and the money belong to the person, not to this one role.
+    const ids = await personAccountIds(req.user);
 
     // Get all users who joined with this partner's code
-    const referredUsers = await User.find({ referredBy: req.user._id })
+    const referredUsers = await User.find({ referredBy: { $in: ids } })
       .select('name role status referralRewardEarned createdAt')
       .sort({ createdAt: -1 })
       .lean();
@@ -71,7 +73,7 @@ router.get(
     const balance = await referralBalance(req.user._id);
 
     // Get ledger (wallet transactions)
-    const ledger = await ReferralEntry.find({ userId: req.user._id })
+    const ledger = await ReferralEntry.find({ userId: { $in: ids } })
       .populate('counterpartyId', 'name')
       .sort({ createdAt: -1 })
       .limit(100)

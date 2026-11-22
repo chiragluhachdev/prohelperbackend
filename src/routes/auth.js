@@ -52,6 +52,8 @@ router.post(
       phone,
       verificationToken,
       accounts: accounts.map((a) => ({ role: a.role, name: a.name, status: a.status })),
+      // Becoming a referral partner is a first-sign-up choice only (see /session).
+      canBePartner: accounts.length === 0 || accounts.some((a) => a.role === ROLES.PARTNER),
     });
   }),
 );
@@ -78,6 +80,19 @@ router.post(
     let isNew = false;
 
     if (!user) {
+      /*
+       * A referral partner is someone new to Pro Helper — a guard, a society
+       * representative. A number that already books or works here keeps the
+       * code it has, so it cannot also open a partner account and get a
+       * second one. (A partner may later start booking or working; the code
+       * and its money follow them — see lib/referral.js.)
+       */
+      if (role === ROLES.PARTNER && (await User.exists({ phone, role: { $in: [ROLES.CUSTOMER, ROLES.HELPER] } }))) {
+        throw conflict(
+          'This number already has a Pro Helper account, so it cannot also be a referral partner. Your referral code is on the Refer & Earn screen.',
+          'PARTNER_NOT_ALLOWED',
+        );
+      }
       user = await User.create({ phone, role, name: '' });
       isNew = true;
       if (role === ROLES.HELPER) {

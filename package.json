@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Pro Helper MVP API — the source of truth for tasks, matching, assignment and money",
+  "description": "Pro Helper MVP API \u2014 the source of truth for tasks, matching, assignment and money",
   "engines": {
     "node": ">=20.11"
   },
@@ -12,7 +12,9 @@
     "start": "node src/server.js",
     "seed": "node src/seed.js",
     "seed:reset": "node src/seed.js --reset",
+    "db:clear": "node src/scripts/clear-db.js",
     "catalog:sync": "node src/scripts/sync-catalog.js",
+    "referral:recode": "node src/scripts/recode-referrals.js",
     "test": "node tests/smoke.mjs"
   },
   "dependencies": {

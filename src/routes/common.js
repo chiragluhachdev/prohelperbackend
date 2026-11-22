@@ -125,6 +125,7 @@ router.get(
         durationLabel: s.durationLabel,
         defaultDurationMins: s.defaultDurationMins,
         inclusions: s.inclusions || [],
+        keywords: s.keywords || [],
         optionsEnabled: Boolean(s.optionsEnabled),
         options: s.optionsEnabled ? s.options || [] : [],
       })),

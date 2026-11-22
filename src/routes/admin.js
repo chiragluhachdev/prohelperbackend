@@ -22,17 +22,19 @@ import { documentUrl } from '../lib/cloudinary.js';
 import { DUES_MATCH, PAYOUT_MATCH, PAYOUT_STAGES, SIGNED_DUES, helperEarnings, openPayoutEntries } from '../lib/wallet.js';
 import { publicPayment } from '../lib/payments.js';
 import { allLocalities, fallbackText, invalidateLocalities, localityPrice } from '../lib/localities.js';
-import { ensureReferralCode, referralBalance } from '../lib/referral.js';
+import { ensureReferralCode, personAccountIds, referralBalance } from '../lib/referral.js';
 
 const router = Router();
 router.use(authenticate, requireAdmin);
 
 /** The referral facts support needs on a customer or helper page. */
 async function referralSummary(user) {
+  // Code, balance and referral count belong to the person — every role on their number.
+  const ids = await personAccountIds(user);
   const [code, balance, referrals, referredBy] = await Promise.all([
     ensureReferralCode(user),
     referralBalance(user._id),
-    ReferralEntry.countDocuments({ userId: user._id, type: { $in: REFERRAL_POINT_TYPES } }),
+    ReferralEntry.countDocuments({ userId: { $in: ids }, type: { $in: REFERRAL_POINT_TYPES } }),
     user.referredBy ? User.findById(user.referredBy).select('name phone role').lean() : null,
   ]);
   return {
@@ -980,7 +982,11 @@ router.patch(
     if (req.body.active != null) service.active = Boolean(req.body.active);
     if (req.body.description != null) service.description = String(req.body.description);
     if (req.body.durationLabel != null) service.durationLabel = String(req.body.durationLabel);
-    if (req.body.category != null) service.category = String(req.body.category);
+    // Left as it was, an old free-text category does not block other edits; changing it must pick a real one.
+    if (req.body.category != null && String(req.body.category) !== service.category) {
+      service.category = await categoryName(req.body.category);
+    }
+    if (req.body.keywords != null) service.keywords = parseKeywords(req.body.keywords);
     if (req.body.icon != null) service.icon = String(req.body.icon);
     if (req.body.inclusions != null) {
       const list = Array.isArray(req.body.inclusions)
@@ -1031,6 +1037,25 @@ const slug = (raw) =>
     .replace(/[^a-z0-9_]+/g, '_')
     .replace(/^_+|_+$/g, '');
 
+/**
+ * A service is filed under one of the admin's categories — the same list the
+ * customer app's Home screen shows — never free text, so a service cannot end
+ * up under a group the app has no tile for. Returns the category's exact name.
+ */
+async function categoryName(raw) {
+  const name = String(raw ?? '').trim();
+  if (!name) throw badRequest('Choose a category for this service.', 'CATEGORY_REQUIRED');
+  const category = await Category.findOne({ name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' } }).select('name').lean();
+  if (!category) throw badRequest(`There is no category called "${name}". Pick one from the list, or add it under Categories first.`, 'CATEGORY_UNKNOWN');
+  return category.name;
+}
+
+/** Search words: trimmed, lower-case, no repeats, a sensible number of them. */
+const parseKeywords = (raw) =>
+  [...new Set((Array.isArray(raw) ? raw : String(raw ?? '').split(/[,\n]/))
+    .map((w) => String(w).trim().toLowerCase())
+    .filter(Boolean))].slice(0, 30);
+
 /** The questions a service asks — validated by the same rules pricing reads them with. */
 const parseOptions = (raw) => normaliseOptions(raw);
 
@@ -1049,7 +1074,8 @@ router.post(
 
     const service = await Service.create({
       code, name, basePrice,
-      category: req.body.category || 'Cleaning',
+      category: await categoryName(req.body.category),
+      keywords: parseKeywords(req.body.keywords),
       description: req.body.description || '',
       icon: req.body.icon || '🧹',
       durationLabel: req.body.durationLabel || '1 - 2 hours',
@@ -1602,18 +1628,23 @@ router.get(
 router.get(
   '/categories',
   wrap(async (req, res) => {
-    const categories = await Category.find().sort({ sortOrder: 1, name: 1 });
-    res.json(categories);
+    const [categories, counts] = await Promise.all([
+      Category.find().sort({ sortOrder: 1, name: 1 }).lean(),
+      Service.aggregate([{ $group: { _id: '$category', total: { $sum: 1 }, live: { $sum: { $cond: ['$active', 1, 0] } } } }]),
+    ]);
+    const byName = new Map(counts.map((c) => [c._id, c]));
+    res.json(categories.map((c) => ({ ...c, serviceCount: byName.get(c.name)?.total || 0, liveServiceCount: byName.get(c.name)?.live || 0 })));
   }),
 );
 
 router.post(
   '/categories',
   wrap(async (req, res) => {
-    const { name, icon, color, active, sortOrder, comingSoon } = req.body;
+    const { icon, color, active, sortOrder, comingSoon } = req.body;
+    const name = String(req.body.name ?? '').trim();
     if (!name) throw badRequest('Category name is required.');
-    
-    const existing = await Category.findOne({ name });
+
+    const existing = await Category.findOne({ name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' } });
     if (existing) throw conflict('Category with this name already exists.');
 
     const category = await Category.create({ name, icon, color, active, sortOrder, comingSoon });
@@ -1628,8 +1659,14 @@ router.put(
     const category = await Category.findById(req.params.id);
     if (!category) throw notFound('Category not found');
 
-    const { name, icon, color, active, sortOrder, comingSoon } = req.body;
-    if (name) category.name = name;
+    const { icon, color, active, sortOrder, comingSoon } = req.body;
+    const name = String(req.body.name ?? '').trim();
+    const oldName = category.name;
+    if (name && name !== oldName) {
+      const clash = await Category.findOne({ _id: { $ne: category._id }, name: { $regex: `^${escapeRegex(name)}$`, $options: 'i' } }).lean();
+      if (clash) throw conflict('Category with this name already exists.');
+      category.name = name;
+    }
     if (icon !== undefined) category.icon = icon;
     if (color !== undefined) category.color = color;
     if (active !== undefined) category.active = active;
@@ -1637,7 +1674,11 @@ router.put(
     if (comingSoon !== undefined) category.comingSoon = comingSoon;
 
     await category.save();
-    await audit(req, { action: 'CATEGORY_UPDATED', entity: 'Category', entityId: category._id, after: req.body });
+    // Services are filed by category name, so a rename takes them along.
+    if (category.name !== oldName) {
+      await Service.updateMany({ category: oldName }, { $set: { category: category.name } });
+    }
+    await audit(req, { action: 'CATEGORY_UPDATED', entity: 'Category', entityId: category._id, before: { name: oldName }, after: req.body });
     res.json(category);
   }),
 );
@@ -1647,7 +1688,16 @@ router.delete(
   wrap(async (req, res) => {
     const category = await Category.findById(req.params.id);
     if (!category) throw notFound('Category not found');
-    
+
+    // Deleting it would leave its services filed under nothing the app shows.
+    const using = await Service.find({ category: category.name }).select('name').lean();
+    if (using.length) {
+      throw conflict(
+        `Move ${using.length === 1 ? `"${using[0].name}"` : `its ${using.length} services`} to another category before deleting "${category.name}".`,
+        'CATEGORY_IN_USE',
+      );
+    }
+
     await Category.deleteOne({ _id: req.params.id });
     await audit(req, { action: 'CATEGORY_DELETED', entity: 'Category', entityId: category._id, before: category.toObject() });
     res.json({ ok: true });
@@ -2369,6 +2419,8 @@ router.get(
       User.find(filter).sort({ createdAt: -1 }).skip(pg.skip).limit(pg.limit).lean(),
       User.countDocuments(filter),
     ]);
+    // Partners added before codes were handed out at creation get theirs now.
+    for (const p of partners) if (!p.referralCode) p.referralCode = await ensureReferralCode(p);
 
     res.json({ partners, total, ...pg });
   }),
@@ -2382,11 +2434,23 @@ router.post(
     if (!cleanPhone || cleanPhone.length !== 10) throw badRequest('Enter a valid 10-digit mobile number.');
     if (!name) throw badRequest('Name is required.');
 
-    const taken = await User.exists({ phone: cleanPhone, role: ROLES.PARTNER });
-    if (taken) throw conflict('A partner with this phone number already exists.');
+    // One number is one person with one referral code — a customer or helper is not made a partner too.
+    const existing = await User.findOne({ phone: cleanPhone, role: { $in: [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER] } })
+      .select('role name').lean();
+    if (existing) {
+      throw conflict(
+        existing.role === ROLES.PARTNER
+          ? 'A partner with this phone number already exists.'
+          : `This number already belongs to a ${existing.role}${existing.name ? ` (${existing.name})` : ''}. One number can hold only one referral code, so it cannot be added as a partner.`,
+        'PHONE_IN_USE',
+      );
+    }
 
-    const partner = await User.create({ phone: cleanPhone, name, role: ROLES.PARTNER });
-    await audit(req, { action: 'PARTNER_CREATED', entity: 'User', entityId: partner._id, after: partner.toObject() });
+    const created = await User.create({ phone: cleanPhone, name: String(name).trim(), role: ROLES.PARTNER });
+    // Handed out now, so the admin can give it to the partner straight away.
+    await ensureReferralCode(created);
+    const partner = await User.findById(created._id).lean();
+    await audit(req, { action: 'PARTNER_CREATED', entity: 'User', entityId: partner._id, after: partner });
     res.status(201).json(partner);
   }),
 );

@@ -20,3 +20,4 @@ export { Payment, PaymentEvent } from './Payment.js';
 export { PromoCode, PromoRedemption } from './PromoCode.js';
 export { Complaint } from './Complaint.js';
 export { Locality, PriceHistory } from './Locality.js';
+export { Counter, nextSequence } from './Counter.js';

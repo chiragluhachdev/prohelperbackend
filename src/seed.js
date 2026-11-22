@@ -16,7 +16,7 @@ import { ADMIN_EMAIL, ADMIN_PASSWORD, ROLES } from './config.js';
 import { CATALOG } from './scripts/catalog.js';
 import { normaliseOptions } from './lib/serviceOptions.js';
 import {
-  Address, HelperProfile, Service, User,
+  Address, Category, HelperProfile, Service, User,
   Task, JobRequest, TaskEvent, Rating, LedgerEntry, Notification, AuditLog, Otp, HelperDocument,
 } from './models/index.js';
 
@@ -48,6 +48,19 @@ async function run() {
   await ensureSettings();
   await ensureLocalities();
   console.log('[seed] settings ready');
+
+  // Every service is filed under a real category — the tiles the app shows —
+  // so make sure each one the catalog uses exists. An admin's own edits to a
+  // category (icon, order, name) are left alone.
+  const CATEGORY_ICONS = { Cleaning: 'sparkles', Cooking: 'restaurant', Laundry: 'shirt', Care: 'heart', Car: 'car', Garden: 'leaf' };
+  const used = [...new Set(SERVICES.map((sv) => sv.category).filter(Boolean))];
+  for (const [i, name] of used.entries()) {
+    await Category.updateOne(
+      { name },
+      { $setOnInsert: { name, icon: CATEGORY_ICONS[name] || 'grid', color: 'forest700', active: true, comingSoon: false, sortOrder: 10 + i } },
+      { upsert: true },
+    );
+  }
 
   for (const s of SERVICES) {
     await Service.updateOne({ code: s.code }, { $set: { ...s, active: true } }, { upsert: true });

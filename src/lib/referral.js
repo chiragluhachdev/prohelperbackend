@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { LedgerEntry, ReferralEntry, User } from '../models/index.js';
+import { LedgerEntry, ReferralEntry, User, nextSequence } from '../models/index.js';
 import { ROLES } from '../config.js';
 import { badRequest, conflict } from './http.js';
 import { getSettings } from './settings.js';
@@ -9,47 +9,95 @@ import { newTxnId } from './ledger.js';
 
 const round2 = (n) => Math.round((n || 0) * 100) / 100;
 
-// No 0/O or 1/I — a code read out over the phone should not be misheard.
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-export const CODE_LENGTH = 6;
-export const CODE_RE = new RegExp(`^[${ALPHABET}]{${CODE_LENGTH}}$`);
+/*
+ * A code is the first three letters of the holder's first name and a running
+ * number: HIM001, RAH002. Easy to read out at a society gate, and the number
+ * is one shared sequence, so no two people can ever be handed the same code.
+ *
+ * Codes handed out before this format (six random characters) keep working.
+ */
+export const CODE_RE = /^[A-Z]{3}\d{3,}$/;
+const LEGACY_CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
+export const isReferralCode = (code) => CODE_RE.test(code) || LEGACY_CODE_RE.test(code);
 
 export const normaliseCode = (code) => String(code ?? '').trim().toUpperCase().replace(/\s/g, '');
 
-function newCode() {
-  let out = '';
-  for (let i = 0; i < CODE_LENGTH; i += 1) out += ALPHABET[crypto.randomInt(ALPHABET.length)];
-  return out;
+/** "Himani Chauhan" → "HIM"; short or non-Latin names are padded so the shape never changes. */
+export function codePrefix(name) {
+  const letters = String(name || '').trim().split(/\s+/)[0].toUpperCase().replace(/[^A-Z]/g, '');
+  return (letters || 'PRO').slice(0, 3).padEnd(3, 'X');
+}
+
+async function newCode(name) {
+  const n = await nextSequence('referral_code');
+  return `${codePrefix(name)}${String(n).padStart(3, '0')}`;
+}
+
+/** Customer, helper and partner accounts on one number are one person. */
+const PERSON_ROLES = [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER];
+
+/** Every account that belongs to the same person as `user` (themselves included). */
+export async function personAccounts(user) {
+  if (!user?.phone) return user?._id ? [{ _id: user._id, role: user.role, referralCode: user.referralCode }] : [];
+  return User.find({ phone: user.phone, role: { $in: PERSON_ROLES } })
+    .select('_id role name referralCode referredBy createdAt')
+    .sort({ createdAt: 1 })
+    .lean();
+}
+
+/** The ids of every account this person holds — what their referral money is summed over. */
+export async function personAccountIds(userOrId) {
+  const user = userOrId?._id ? userOrId : await User.findById(userOrId).select('_id phone role referralCode').lean();
+  if (!user) return [asId(userOrId)];
+  return (await personAccounts(user)).map((a) => asId(a._id));
 }
 
 /**
- * Every account gets its code the first time it is asked for, and keeps it.
- * The unique index settles the rare collision; the filter makes two
- * simultaneous first requests agree on one code.
+ * One person, one code. The first account on a number to need a code gets
+ * it, and every other role on that number shows the same code — signing up as
+ * a helper after being a partner does not hand out a second one, and whatever
+ * the code earned stays with it.
+ *
+ * Returns '' while nobody on the number has a name yet: the code is built from
+ * the name, so it waits for profile setup rather than becoming "PRO001".
  */
 export async function ensureReferralCode(user) {
   if (user.referralCode) return user.referralCode;
+
+  const accounts = await personAccounts(user);
+  const held = accounts.find((a) => a.referralCode);
+  if (held) return held.referralCode;
+
+  const name = user.name || accounts.find((a) => a.name)?.name || '';
+  if (!name.trim()) return '';
+
   for (let attempt = 0; attempt < 8; attempt += 1) {
     try {
       const updated = await User.findOneAndUpdate(
-        { _id: user._id, $or: [{ referralCode: { $exists: false } }, { referralCode: null }] },
-        { $set: { referralCode: newCode() } },
+        { _id: user._id, $or: [{ referralCode: { $exists: false } }, { referralCode: null }, { referralCode: '' }] },
+        { $set: { referralCode: await newCode(name) } },
         { new: true },
       ).lean();
       if (updated) return updated.referralCode;
       const current = await User.findById(user._id).select('referralCode').lean();
       if (current?.referralCode) return current.referralCode;
     } catch (err) {
+      // A code already taken (an old import, a hand edit): take the next number.
       if (err?.code !== 11000) throw err;
     }
   }
   throw new Error('Could not allocate a referral code');
 }
 
-/** A user's referral balance: every row added up. Never negative in practice. */
+/**
+ * A person's referral balance: every row on every account they hold, added up.
+ * Changing role never moves money — a partner who starts working as a helper
+ * sees the same balance there. Never negative in practice.
+ */
 export async function referralBalance(userId) {
+  const ids = await personAccountIds(userId);
   const [row] = await ReferralEntry.aggregate([
-    { $match: { userId: asId(userId) } },
+    { $match: { userId: { $in: ids } } },
     { $group: { _id: null, total: { $sum: '$amount' } } },
   ]);
   return round2(row?.total);
@@ -104,7 +152,7 @@ export async function checkReferralCode(user, rawCode) {
   if (!settings.referral_enabled) throw badRequest('Referral codes are not being accepted right now.', 'REFERRALS_DISABLED');
 
   const code = normaliseCode(rawCode);
-  if (!CODE_RE.test(code)) throw badRequest('A referral code is 6 letters and numbers.', 'REFERRAL_CODE_INVALID');
+  if (!isReferralCode(code)) throw badRequest('Enter a valid referral code, like HIM001.', 'REFERRAL_CODE_INVALID');
 
   const referrer = await User.findOne({ referralCode: code, status: 'active' }).select('name phone role').lean();
   if (!referrer) throw badRequest('That referral code does not exist.', 'REFERRAL_CODE_INVALID');
@@ -114,6 +162,11 @@ export async function checkReferralCode(user, rawCode) {
     throw badRequest('You cannot use your own referral code.', 'REFERRAL_OWN_CODE');
   }
   if (user.referredBy) throw conflict('You have already used a referral code.', 'REFERRAL_ALREADY_APPLIED');
+  // Joining once means once per person: a second role on the same number cannot join again.
+  const siblings = await personAccounts(user);
+  if (siblings.some((a) => a.referredBy)) {
+    throw conflict('You have already used a referral code.', 'REFERRAL_ALREADY_APPLIED');
+  }
 
   const windowDays = Number(settings.referral_apply_window_days) || 0;
   if (windowDays > 0 && user.createdAt && Date.now() - new Date(user.createdAt).getTime() > windowDays * 86_400_000) {
