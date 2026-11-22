@@ -2193,7 +2193,8 @@ const createdPartner = await api('/api/admin/partners', { method: 'POST', token:
 ok('an admin sets up a referral partner', Boolean(createdPartner._id || createdPartner.id), JSON.stringify(createdPartner).slice(0, 120));
 const partnerToken = await login(partnerPhone, 'partner');
 const partnerDash = await api('/api/partner/dashboard', { token: partnerToken });
-ok('the partner has a code to share', /^[A-Z2-9]{6}$/.test(String(partnerDash.code)), String(partnerDash.code));
+ok('the partner has a code to share, ready from the moment the admin adds them',
+  /^[A-Z]{3}\d{3,}$/.test(String(partnerDash.code)) && partnerDash.code === createdPartner.referralCode, String(partnerDash.code));
 
 const referredCustomer = await makeCustomer(`6${RUN}0042`.slice(0, 10), 'Guard Referral');
 const partnerApply = await api('/api/referrals/apply', { method: 'POST', token: referredCustomer.token, body: { code: partnerDash.code } });
