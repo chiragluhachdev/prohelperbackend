@@ -1582,7 +1582,10 @@ router.put(
       } else if (typeof before[key] === 'boolean') {
         patch[key] = value === true || value === 'true' || value === 1 || value === '1';
       } else {
-        patch[key] = String(value);
+        patch[key] = String(value).trim();
+        if (key === 'app_download_url' && patch[key] && !/^https:\/\/\S+$/i.test(patch[key])) {
+          throw badRequest('The download link must be a full https:// address.', 'INVALID_SETTING');
+        }
         if (SETTING_CHOICES[key] && !SETTING_CHOICES[key].includes(patch[key])) {
           throw badRequest(`"${key}" must be one of: ${SETTING_CHOICES[key].join(', ')}.`, 'INVALID_SETTING');
         }
@@ -2482,7 +2485,15 @@ router.get(
       RedemptionRequest.countDocuments(filter),
     ]);
 
-    res.json({ requests, total, ...pg });
+    /* The dashboard reads `id` (and `userId.id`). Raw documents only carry
+       `_id`, so Accept and Reject were sending "undefined" and failing with
+       "That id is not valid". */
+    const ref = (u) => (u && typeof u === 'object' ? { id: String(u._id), name: u.name || '', phone: u.phone || '' } : u);
+    res.json({
+      requests: requests.map((r) => ({ ...r, id: String(r._id), userId: ref(r.userId), processedBy: ref(r.processedBy) })),
+      total,
+      ...pg,
+    });
   }),
 );
 

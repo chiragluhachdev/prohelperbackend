@@ -176,18 +176,61 @@ export async function walletStatement(userId, { limit = 100 } = {}) {
     { $group: { _id: null, net: { $sum: '$pricing.helperPayout' } } },
   ]);
 
+  // What has been paid toward the dues so far (from referral balance, or
+  // collected by an admin), so "owed" can be traced back to the jobs.
+  const payments = await LedgerEntry.find({ userId: helperId, type: 'DUES_PAYMENT' })
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .lean();
+  // Open dues, split into what the jobs added and what has been paid off.
+  const open = await LedgerEntry.aggregate([
+    { $match: { userId: helperId, ...DUES_MATCH } },
+    { $group: { _id: '$type', total: { $sum: '$amount' } } },
+  ]);
+  const openOf = (type) => round2(open.find((r) => r._id === type)?.total);
+
   return {
     ...balances,
     netEarning: round2(all?.net),
     bookings: count,
     truncated: count > tasks.length,
-    groups: tasks.map((t) => ({
-      taskId: String(t._id),
-      code: t.code,
-      at: t.paidAt || t.completedAt,
-      method: t.paymentMode === 'ONLINE' ? 'ONLINE' : 'CASH',
-      services: (t.services || []).map((s) => ({ code: s.code, name: s.name })),
-      lines: walletLines(t),
+    groups: tasks.map((t) => {
+      const p = t.pricing || {};
+      const online = t.paymentMode === 'ONLINE';
+      const payout = round2(p.helperPayout);
+      // Cash job: the helper is holding what the customer paid; the part that
+      // is not theirs is what they owe. If Pro Helper gave the customer more
+      // than its own share (a large referral credit), Pro Helper owes the rest.
+      const collected = online ? 0 : round2((p.total || 0) - (p.referralCredit || 0));
+      const diff = online ? -payout : round2(collected - payout);
+      return {
+        taskId: String(t._id),
+        code: t.code,
+        at: t.paidAt || t.completedAt,
+        method: online ? 'ONLINE' : 'CASH',
+        services: (t.services || []).map((s) => ({ code: s.code, name: s.name })),
+        lines: walletLines(t),
+        /** What this job earned the helper, after every deduction. */
+        net: payout,
+        /** Cash the helper collected for this job. */
+        collected,
+        /** What the helper owes Pro Helper for this job (cash jobs). */
+        owed: Math.max(0, diff),
+        /** What Pro Helper owes the helper for this job. */
+        dueToYou: Math.max(0, round2(-diff)),
+      };
+    }),
+    /** How the dues were worked out: owed on all cash jobs, less what has been paid. */
+    duesWorking: {
+      owedOnJobs: openOf('PLATFORM_COMMISSION'),
+      paid: openOf('DUES_PAYMENT'),
+    },
+    payments: payments.map((e) => ({
+      id: String(e._id),
+      at: e.createdAt,
+      amount: round2(e.amount),
+      source: e.source === 'REFERRAL' || /referral/i.test(e.note || '') ? 'REFERRAL' : 'OTHER',
+      settled: !!e.settled,
     })),
   };
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { LedgerEntry } from '../models/index.js';
+import { istDayStart, istWeekStart } from './time.js';
 
 /** The id a transaction is known by outside the database (UC-C35). */
 export const newTxnId = () => `TXN-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -58,12 +59,9 @@ export async function earningsSummary(userId) {
     },
   ]);
 
-  const startOfWeek = new Date();
-  startOfWeek.setHours(0, 0, 0, 0);
-  startOfWeek.setDate(startOfWeek.getDate() - ((startOfWeek.getDay() + 6) % 7)); // Monday
-
-  const startOfDay = new Date();
-  startOfDay.setHours(0, 0, 0, 0);
+  // Monday and midnight in India time — the server's own clock is UTC.
+  const startOfWeek = istWeekStart();
+  const startOfDay = istDayStart();
 
   const [week] = await LedgerEntry.aggregate([
     { $match: { userId, type: 'JOB_EARNING', direction: 'CREDIT', createdAt: { $gte: startOfWeek } } },

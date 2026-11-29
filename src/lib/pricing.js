@@ -1,5 +1,6 @@
 import { getSettings } from './settings.js';
 import { Service } from '../models/index.js';
+import { bookableServices } from './catalog.js';
 import { badRequest } from './http.js';
 import { evaluateAnswers } from './serviceOptions.js';
 import { promoDiscountFor } from './promo.js';
@@ -93,7 +94,8 @@ export async function quote(selections, ctx = {}) {
   }
 
   const settings = await getSettings();
-  const services = await Service.find({ code: { $in: codes }, active: true }).lean();
+  // Only what is bookable now: a service in a switched-off category cannot be booked either.
+  const services = await bookableServices({ code: { $in: codes } });
   const byCode = new Map(services.map((s) => [s.code, s]));
 
   // This locality's price list, if the booking has one.

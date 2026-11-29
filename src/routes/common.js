@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { bookableServices } from '../lib/catalog.js';
+import { rewardRates } from '../lib/referral.js';
 import crypto from 'node:crypto';
 import { Complaint, Notification, Service, Category, Task } from '../models/index.js';
 import { authenticate } from '../lib/auth.js';
@@ -39,6 +41,10 @@ router.get(
           high: settings.rating_reasons_customer_high || [],
         },
       },
+      // What joining with a referral code is worth — shown on the invite page and in the apps.
+      referral: settings.referral_enabled ? { enabled: true, ...rewardRates(settings) } : { enabled: false },
+      // Where "Download the app" goes (empty: the Play Store listing).
+      appDownloadUrl: settings.app_download_url || '',
     });
   }),
 );
@@ -109,7 +115,8 @@ router.get(
 router.get(
   '/services',
   wrap(async (req, res) => {
-    const services = await Service.find({ active: true }).sort({ sortOrder: 1, name: 1 }).lean();
+    // Services in a category that is switched off or "coming soon" are not offered.
+    const services = await bookableServices();
     const { locality, services: priced } = await pricedForLocality(services, req.query.society);
     res.json({
       locality: locality ? { code: locality.code, name: locality.name } : null,

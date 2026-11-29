@@ -152,9 +152,10 @@ export const DEFAULT_SETTINGS = {
    *   Joining bonus   — paid to the person who joined with it.
    *
    * Each is set per role, and the rate follows the role of whoever is being
-   * paid: a helper who refers earns helper referral points, a customer who
-   * joins earns the customer joining bonus. A referral partner counts as a
-   * helper on both sides. Nothing is paid until the person who joined
+   * paid: the referrer earns the referral points of whoever JOINED (a helper
+   * joining pays helper referral points, a customer joining pays customer
+   * referral points), and the person who joined earns their own role's
+   * joining bonus. A referral partner joining counts as a helper. Nothing is paid until the person who joined
    * finishes their first booking.
    */
   helper_referral_points: 300,
@@ -162,6 +163,12 @@ export const DEFAULT_SETTINGS = {
   customer_referral_points: 100,
   customer_joining_bonus: 100,
   referral_apply_window_days: 7,   // a code can only be entered this soon after signing up
+  /**
+   * Where "Download the app" on an invite page goes. Empty: the Play Store
+   * listing. Until the app is published there, set it to wherever the APK is
+   * hosted, or the button lands on Google's "not found" page.
+   */
+  app_download_url: '',
   referral_max_booking_percent: 50, // at most this share of a booking's total can be paid with referral balance
   /**
    * What earns the reward (UC-C33): the referred person's first COMPLETED job,

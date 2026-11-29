@@ -127,11 +127,24 @@ export const REFERRAL_EARNING_TYPES = [...REFERRAL_POINT_TYPES, ...JOINING_BONUS
 export const rateSide = (role) => (role === ROLES.CUSTOMER ? 'customer' : 'helper');
 
 /**
- * Referral points: what the person whose code was used earns, at their own
- * role's rate — not the rate of whoever joined.
+ * Referral points: what the person whose code was used earns — set by who
+ * JOINED. Bringing in a helper pays the helper rate, bringing in a customer
+ * pays the customer rate, whoever the referrer is (customer, helper or
+ * partner). Before, it went by the referrer's own role, so a customer who
+ * brought in a helper was paid the customer rate.
  */
-export function rewardFor(settings, referrerRole) {
-  return Number(settings[`${rateSide(referrerRole)}_referral_points`]) || 0;
+export function rewardFor(settings, joinerRole) {
+  return Number(settings[`${rateSide(joinerRole)}_referral_points`]) || 0;
+}
+
+/** Both rates, for screens that explain what a code can earn. */
+export function rewardRates(settings) {
+  return {
+    // what the referrer gets when someone joins as…
+    reward: { customer: rewardFor(settings, ROLES.CUSTOMER), helper: rewardFor(settings, ROLES.HELPER) },
+    // what the person who joins gets, as…
+    welcome: { customer: welcomeFor(settings, ROLES.CUSTOMER), helper: welcomeFor(settings, ROLES.HELPER) },
+  };
 }
 
 /** Joining bonus: what the person who joined earns, at their own role's rate. */
@@ -175,7 +188,7 @@ export async function checkReferralCode(user, rawCode) {
 
   return {
     referrer, code,
-    reward: rewardFor(settings, referrer.role),
+    reward: rewardFor(settings, user.role),
     welcome: welcomeFor(settings, user.role),
   };
 }
@@ -205,7 +218,7 @@ export async function applyReferral(user, rawCode) {
  * and they joined with a referral code, post the rewards to both parties.
  */
 export async function triggerFirstBookingRewards(userId, task) {
-  const user = await User.findById(userId).populate('referredBy', 'name role status').lean();
+  const user = await User.findById(userId).populate('referredBy', 'name role status referralCode').lean();
   if (!user || !user.referredBy || user.referralRewardEarned) return;
 
   const referrer = user.referredBy;
@@ -214,9 +227,9 @@ export async function triggerFirstBookingRewards(userId, task) {
   const settings = await getSettings();
   if (!settings.referral_enabled) return;
 
-  // Each side is paid from their own role's rate card.
+  // Both amounts follow the role of the person who joined.
   const isPartner = referrer.role === ROLES.PARTNER;
-  const reward = rewardFor(settings, referrer.role);
+  const reward = rewardFor(settings, user.role);
   const welcome = welcomeFor(settings, user.role);
 
   // Mark the reward as earned atomically so we don't double-pay
@@ -228,9 +241,9 @@ export async function triggerFirstBookingRewards(userId, task) {
 
   if (reward > 0) {
     await post({
-      userId: referrer._id, type: referralPointsType(referrer.role), amount: reward, counterpartyId: user._id, taskId: task?._id,
+      userId: referrer._id, type: referralPointsType(user.role), amount: reward, counterpartyId: user._id, taskId: task?._id,
       ref: `referral:${user._id}:referrer`,
-      note: isPartner ? `Cashback — ${firstName(user.name) || 'someone'} you signed up finished their first booking` : `Joined with code ${referrer.referralCode || ''}`,
+      note: `${isPartner ? 'Cashback — ' : ''}${firstName(user.name) || 'Someone'} joined as a ${rateSide(user.role)} and finished their first booking`,
     });
   }
   if (welcome > 0) {
@@ -324,15 +337,31 @@ export async function settleDuesFromReferral(helper) {
     );
   }
 
+  /*
+   * Both rows carry a transaction id. Before, they did not: the first payment
+   * took the one "no id" slot on the ledger's unique index, every later one
+   * failed on it — after the referral money had already been taken. So the
+   * balance went down while the dues did not, again on every tap.
+   *
+   * Now the dues payment is written first, and if anything after it fails,
+   * both rows are taken back out, so either both happen or neither does.
+   */
   const id = crypto.randomUUID();
-  const spent = await ReferralEntry.create({
-    userId: helper._id, type: 'DUES_SETTLEMENT', amount: -amount,
-    ref: `settle:${id}`, note: 'Used to pay platform dues',
-  });
   const paid = await LedgerEntry.create({
     userId: helper._id, type: 'DUES_PAYMENT', direction: 'CREDIT', amount,
-    ref: `referral-settle:${id}`, note: 'Paid from referral balance',
+    ref: `referral-settle:${id}`, txnId: newTxnId(), source: 'REFERRAL',
+    note: 'Paid from referral balance',
   });
+  let spent;
+  try {
+    spent = await ReferralEntry.create({
+      userId: helper._id, type: 'DUES_SETTLEMENT', amount: -amount,
+      ref: `settle:${id}`, txnId: newTxnId(), note: 'Used to pay platform dues',
+    });
+  } catch (err) {
+    await LedgerEntry.deleteOne({ _id: paid._id });
+    throw err;
+  }
 
   const [balanceAfter, duesAfter] = await Promise.all([
     referralBalance(helper._id),

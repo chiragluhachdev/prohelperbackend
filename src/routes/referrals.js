@@ -7,7 +7,7 @@ import { getSettings } from '../lib/settings.js';
 import { helperDues } from '../lib/wallet.js';
 import {
   applyReferral, checkReferralCode, ensureReferralCode, maxBookingPercent, personAccountIds, personAccounts, referralBalance,
-  REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, rewardFor, settleDuesFromReferral, welcomeFor,
+  REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, rewardFor, rewardRates, settleDuesFromReferral, welcomeFor,
 } from '../lib/referral.js';
 
 const router = Router();
@@ -54,8 +54,10 @@ router.get(
       code,
       role: req.user.role,
       enabled: Boolean(settings.referral_enabled),
-      // Referral points at this person's own rate, whoever ends up joining.
-      rewardAmount: rewardFor(settings, req.user.role),
+      // What a referral pays depends on who joins: a customer or a helper.
+      rewards: rewardRates(settings).reward,
+      // Older app builds read a single figure: the customer rate.
+      rewardAmount: rewardFor(settings, ROLES.CUSTOMER),
       // The joining bonus their friend gets depends on the friend's own role.
       welcome: {
         customer: welcomeFor(settings, ROLES.CUSTOMER),

@@ -6,7 +6,7 @@ import { authenticate, requireRole } from '../lib/auth.js';
 import { wrap, badRequest, conflict } from '../lib/http.js';
 import { getSettings } from '../lib/settings.js';
 import {
-  ensureReferralCode, personAccountIds, REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, referralBalance, rewardFor,
+  ensureReferralCode, personAccountIds, REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, referralBalance, rewardFor, rewardRates,
 } from '../lib/referral.js';
 import { newTxnId } from '../lib/ledger.js';
 import { upload, uploadBuffer } from '../lib/cloudinary.js';
@@ -31,6 +31,9 @@ router.put(
     // A partner needs nothing more than a name: sign-up is finished.
     req.user.signupComplete = true;
     await req.user.save();
+    // The code is built from the name, so hand it out now — the dashboard the
+    // partner lands on next must never show an empty code or share a broken link.
+    await ensureReferralCode(req.user);
 
     res.json({ success: true, user: publicUser(req.user) });
   })
@@ -88,8 +91,9 @@ router.get(
       .limit(50)
       .lean();
 
-    // A referral partner is paid as a helper for every referral (UC-C34).
-    const rewardAmount = rewardFor(settings, ROLES.PARTNER);
+    // What each referral pays depends on whether a customer or a helper joined.
+    const rates = rewardRates(settings);
+    const rewardAmount = rates.reward.helper;
     // What each referral really paid, so changing the rate never rewrites history.
     const paidFor = new Map(
       ledger.filter((r) => REFERRAL_POINT_TYPES.includes(r.type) && r.counterpartyId)
@@ -101,13 +105,15 @@ router.get(
     const redeemed = round2(-sum(['BOOKING_REDEMPTION', 'DUES_SETTLEMENT', 'BOOKING_REFUND', 'PARTNER_REDEMPTION']));
     
     // Total pending from referred users who haven't completed a booking
-    const pendingReferrals = referredUsers.filter((u) => !u.referralRewardEarned).length;
-    const pendingRewards = round2(pendingReferrals * rewardAmount);
+    const pendingReferrals = referredUsers.filter((u) => !u.referralRewardEarned);
+    const pendingRewards = round2(pendingReferrals.reduce((t, u) => t + rewardFor(settings, u.role), 0));
 
     res.json({
       code,
       enabled: Boolean(settings.referral_enabled),
       rewardAmount,
+      rewards: rates.reward,
+      welcome: rates.welcome,
       balance,
       totals: {
         totalReferrals: referredUsers.length,
@@ -122,7 +128,7 @@ router.get(
         name: firstName(u.name),
         role: u.role,
         status: u.referralRewardEarned ? 'Completed' : 'Pending',
-        reward: u.referralRewardEarned ? paidFor.get(String(u._id)) ?? rewardAmount : 0,
+        reward: u.referralRewardEarned ? paidFor.get(String(u._id)) ?? rewardFor(settings, u.role) : 0,
       })),
       ledger: ledger.map(r => ({
         id: String(r._id),

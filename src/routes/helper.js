@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
+import { istDayStart } from '../lib/time.js';
 import { markSignupComplete } from '../lib/signup.js';
 import {
   HelperDocument, HelperProfile, JobRequest, LedgerEntry,
@@ -399,14 +400,23 @@ router.post(
 router.get(
   '/home',
   wrap(async (req, res) => {
-    const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date(startOfDay); endOfDay.setDate(endOfDay.getDate() + 1);
+    // Today in India time, not the server's UTC day.
+    const startOfDay = istDayStart();
+    const endOfDay = new Date(startOfDay.getTime() + 86_400_000);
 
     const [todayCount, earnings, upcoming] = await Promise.all([
+      /* Today's jobs: everything booked for today that is still on, under way
+         or done. A cash job is SETTLED the moment it is paid, so leaving that
+         out made a finished job vanish from the count. */
       Task.countDocuments({
         helperId: req.user._id,
-        scheduledAt: { $gte: startOfDay, $lt: endOfDay },
-        status: { $in: [TASK_STATUS.ACCEPTED, TASK_STATUS.IN_PROGRESS, TASK_STATUS.COMPLETION_PENDING, TASK_STATUS.COMPLETED] },
+        $or: [
+          { scheduledAt: { $gte: startOfDay, $lt: endOfDay } },
+          { completedAt: { $gte: startOfDay, $lt: endOfDay } },
+        ],
+        status: {
+          $in: [TASK_STATUS.ACCEPTED, TASK_STATUS.IN_PROGRESS, TASK_STATUS.COMPLETION_PENDING, TASK_STATUS.COMPLETED, TASK_STATUS.SETTLED],
+        },
       }),
       earningsSummary(req.user._id),
       Task.find({

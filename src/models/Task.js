@@ -205,7 +205,8 @@ const taskSchema = new mongoose.Schema(
         _id: false,
         helperId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
         helperName: String,
-        by: { type: String, enum: ['helper', 'admin', 'system'] },
+        // 'customer': the customer asked for a different helper before the job started.
+        by: { type: String, enum: ['helper', 'admin', 'system', 'customer'] },
         reason: String,
         previousStatus: String,
         at: Date,

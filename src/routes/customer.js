@@ -9,7 +9,7 @@ import { CUSTOMER_TABS, ratingInput, serializeTask } from '../lib/views.js';
 import { cancelBooking, customerCancellable } from '../lib/cancellation.js';
 import { recordRejection } from '../lib/accounts.js';
 import { newTaskCode, mustTransition, transition } from '../lib/taskflow.js';
-import { logSearchStarted, searchFields, startSearch } from '../matching.js';
+import { logSearchStarted, releaseHelperJob, searchFields, startSearch } from '../matching.js';
 import { notify } from '../lib/notify.js';
 import { postEntry } from '../lib/ledger.js';
 import { checkPromo, recordPromoUse } from '../lib/promo.js';
@@ -552,6 +552,28 @@ router.post(
     if (!updated) throw conflict('This booking is not waiting for a helper.', 'INVALID_STATE');
     await logSearchStarted(updated, await getSettings(), 'Search restarted by the customer');
 
+    res.json({ task: serializeTask(updated) });
+  }),
+);
+
+/**
+ * POST /api/customer/tasks/:id/change-helper — the customer would rather have
+ * someone else. Allowed until the job starts: the helper is released (with no
+ * mark against them — it was not their doing), the search starts again
+ * without them, and they are told the job has moved on.
+ */
+router.post(
+  '/tasks/:id/change-helper',
+  wrap(async (req, res) => {
+    const task = await Task.findOne({ _id: req.params.id, customerId: req.user._id }).select('status helperId').lean();
+    if (!task) throw notFound('Booking not found.');
+    if (task.status !== TASK_STATUS.ACCEPTED || !task.helperId) {
+      throw conflict('The helper can only be changed before the job starts.', 'NOT_REASSIGNABLE');
+    }
+    const reason = String(req.body.reason || '').trim().slice(0, 300) || 'No reason given';
+    const { task: updated } = await releaseHelperJob(task._id, {
+      by: 'customer', actorId: req.user._id, reason, action: 'research', countRejection: false,
+    });
     res.json({ task: serializeTask(updated) });
   }),
 );

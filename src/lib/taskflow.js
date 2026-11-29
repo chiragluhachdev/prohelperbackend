@@ -91,7 +91,8 @@ export async function transition(taskId, from, to, options = {}) {
     const qualifying = settings.referral_qualify_event === 'SETTLED' ? 'SETTLED' : 'COMPLETED';
     if (to === qualifying) {
       // Both the customer and the helper may be finishing their own first booking.
-      Promise.all([
+      // Awaited, so the balances are right by the time the app reloads.
+      await Promise.all([
         triggerFirstBookingRewards(task.customerId, task),
         task.helperId ? triggerFirstBookingRewards(task.helperId, task) : Promise.resolve(),
       ]).catch((err) => console.error('[referral] first booking rewards failed', task.code, err.message));

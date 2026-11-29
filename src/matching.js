@@ -536,7 +536,7 @@ export async function releaseHelperJob(taskId, { by, actorId, reason, action, co
   const drop = { helperId, helperName: helper?.name || '', by, reason, previousStatus: task.status, at: now };
   const slotPassed = task.bookingType !== 'instant' && task.scheduledAt && new Date(task.scheduledAt) <= now;
   const research = (action || settings.helper_cancel_action) !== 'cancel' && !slotPassed;
-  const who = by === 'helper' ? helper?.name || 'The helper' : by === 'admin' ? 'An admin' : 'Pro Helper';
+  const who = by === 'helper' ? helper?.name || 'The helper' : by === 'admin' ? 'An admin' : by === 'customer' ? 'The customer' : 'Pro Helper';
   const meta = { step: 'HELPER_CANCELLED', helperId: String(helperId), helperName: helper?.name || '', by };
 
   let updated;
@@ -546,18 +546,27 @@ export async function releaseHelperJob(taskId, { by, actorId, reason, action, co
       unset: { helperId: '', 'startOtp.code': '' },
       extraFilter: { helperId },
       actorType: by, actorId,
-      reason: `${who} dropped the job: ${reason}`,
+      reason: by === 'customer' ? `The customer asked for a different helper: ${reason}` : `${who} dropped the job: ${reason}`,
       meta,
     });
     if (!updated) throw conflict('This job has already moved on.', 'INVALID_STATE');
     await Task.updateOne({ _id: task._id }, { $push: { helperCancellations: drop } });
     await JobRequest.updateMany({ taskId: task._id, helperId, status: 'ACCEPTED' }, { $set: { status: 'CANCELLED' } });
-    await logSearchStarted(updated, settings, `Search restarted — ${helper?.name || 'the helper'} dropped the job`);
+    await logSearchStarted(updated, settings, by === 'customer'
+      ? `Search restarted — the customer asked for someone other than ${helper?.name || 'the helper'}`
+      : `Search restarted — ${helper?.name || 'the helper'} dropped the job`);
     setImmediate(() => dispatchTask(updated._id).catch((e) => console.error('[match]', e.message)));
 
-    await notify(task.customerId, 'HELPER_CANCELLED', 'Finding you another helper',
-      `${helper?.name || 'Your helper'} can no longer make it to ${task.code}. We are finding someone else.`,
-      { taskId: String(task._id), code: task.code, helperName: helper?.name || '', research: '1' });
+    if (by === 'customer') {
+      // The customer did this themselves; it is the helper who needs telling.
+      await notify(helperId, 'JOB_REASSIGNED', 'Job reassigned',
+        `The customer has asked for a different helper for ${task.code}. It is no longer on your list.`,
+        { taskId: String(task._id), code: task.code });
+    } else {
+      await notify(task.customerId, 'HELPER_CANCELLED', 'Finding you another helper',
+        `${helper?.name || 'Your helper'} can no longer make it to ${task.code}. We are finding someone else.`,
+        { taskId: String(task._id), code: task.code, helperName: helper?.name || '', research: '1' });
+    }
   } else {
     updated = await mustTransition(task._id, [TASK_STATUS.ACCEPTED], TASK_STATUS.CANCELLED, {
       set: {
