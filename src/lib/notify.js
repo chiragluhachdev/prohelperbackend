@@ -71,6 +71,21 @@ export async function notifyMany(userIds, type, title, body = '', data = {}, { s
  * @param taskId the job
  * @param except a helper whose phone should be left alone (the one who won it)
  */
+/** Stop these jobs ringing on one helper's phone — they took a job at the same time. */
+export async function closeJobAlertsFor(helperId, taskIds) {
+  try {
+    if (!taskIds.length) return 0;
+    const user = await User.findOne({ _id: helperId, fcmToken: { $ne: null } }).select('fcmToken').lean();
+    if (!user) return 0;
+    let sent = 0;
+    for (const id of taskIds) sent += (await sendDataPush([user.fcmToken], { type: 'JOB_CLOSED', taskId: String(id) })) || 0;
+    return sent;
+  } catch (err) {
+    console.error('[notify] closing job alerts failed', err.message);
+    return 0;
+  }
+}
+
 export async function closeJobAlerts(taskId, { except } = {}) {
   try {
     const alerted = await JobRequest.find({ taskId }).distinct('helperId');

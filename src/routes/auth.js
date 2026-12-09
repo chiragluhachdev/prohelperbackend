@@ -7,6 +7,7 @@ import { signToken, verifyPassword, authenticate } from '../lib/auth.js';
 import { wrap, badRequest, conflict, unauthorized, forbidden, accountBlocked } from '../lib/http.js';
 import { notify } from '../lib/notify.js';
 import { COMPLETE, discardDraftAccount } from '../lib/signup.js';
+import { ensureReferralCode } from '../lib/referral.js';
 
 const router = Router();
 
@@ -128,8 +129,18 @@ router.post(
     if (req.user.signupComplete !== false) {
       throw conflict('This account is already set up — sign out instead.', 'SIGNUP_COMPLETE');
     }
-    await discardDraftAccount(req.user._id);
-    res.json({ ok: true });
+    const me = req.user;
+    await discardDraftAccount(me._id);
+    /* Someone who switched roles and then backed out goes back to the
+       account they came from, still signed in — the one they ask for if it
+       is theirs, else any finished one on the number. */
+    let fallback = null;
+    const back = PERSON_ROLES.includes(req.body?.returnTo) ? req.body.returnTo : null;
+    const others = await User.find({ phone: me.phone, role: { $in: PERSON_ROLES }, status: 'active', ...COMPLETE })
+      .select('role').lean();
+    const pick = others.find((a) => a.role === back) || others[0];
+    if (me.phone && pick) fallback = await sessionForRole(me, pick.role, { create: false });
+    res.json({ ok: true, fallback });
   }),
 );
 
@@ -175,7 +186,85 @@ router.get(
       body.documentCount = docCount;
     }
 
+    body.accounts = await switchableAccounts(user);
     res.json(body);
+  }),
+);
+
+/* -------------------------------------------------------------- switch role */
+
+const PERSON_ROLES = [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER];
+
+/**
+ * Every role this person (this phone number) has or may open, for the
+ * "Switch to…" menu. A referral partner may start booking or working; a
+ * customer or helper may only go back to a partner account they already
+ * have (opening one would hand the same person a second way to earn).
+ */
+async function switchableAccounts(user) {
+  if (!user.phone || !PERSON_ROLES.includes(user.role)) return [];
+  const held = await User.find({ phone: user.phone, role: { $in: PERSON_ROLES } })
+    .select('role name status signupComplete')
+    .lean();
+  const byRole = new Map(held.map((a) => [a.role, a]));
+  return PERSON_ROLES.map((role) => {
+    const a = byRole.get(role);
+    const complete = !!a && a.signupComplete !== false;
+    return {
+      role,
+      current: role === user.role,
+      exists: complete,
+      // Started but not finished — switching carries on with it.
+      draft: !!a && !complete,
+      blocked: a?.status === 'blocked',
+      canOpen: !a && role !== ROLES.PARTNER,
+    };
+  });
+}
+
+/** Signs this person in as their account in `role`, creating it if allowed. */
+async function sessionForRole(current, role, { create = true } = {}) {
+  let target = await User.findOne({ phone: current.phone, role });
+  let isNew = false;
+  if (!target) {
+    if (!create) return null;
+    if (role === ROLES.PARTNER) {
+      throw conflict('Only someone who joined as a referral partner can switch to the partner view.', 'PARTNER_NOT_ALLOWED');
+    }
+    // Same person: start the new role with the name they already gave us.
+    target = await User.create({
+      phone: current.phone, role, name: current.name || '', photoUrl: current.photoUrl || undefined,
+      signupComplete: false,
+    });
+    isNew = true;
+    if (role === ROLES.HELPER) await HelperProfile.create({ userId: target._id, approvalStatus: HELPER_APPROVAL.DRAFT });
+  }
+  if (target.status === 'blocked') throw accountBlocked(target.blockReason);
+  // One person, one code: a code is only ever stored on one of their
+  // accounts, and every other role reads it from there (lib/referral.js).
+  await ensureReferralCode(target);
+  target.lastLoginAt = new Date();
+  await target.save();
+  return { token: signToken(target), isNew, user: publicUser(target) };
+}
+
+/**
+ * POST /api/auth/switch-role { role } — move between this person's roles
+ * without another OTP: partner ↔ customer ↔ helper. Their referral code,
+ * balance and history are the person's, so they come along unchanged.
+ */
+router.post(
+  '/switch-role',
+  authenticate,
+  wrap(async (req, res) => {
+    const role = req.body.role;
+    if (!PERSON_ROLES.includes(role)) throw badRequest('Choose a valid role.', 'INVALID_ROLE');
+    if (!PERSON_ROLES.includes(req.user.role)) throw forbidden('This account cannot switch roles.');
+    if (role === req.user.role) throw badRequest('You are already using this account.', 'SAME_ROLE');
+    if (req.user.signupComplete === false) {
+      throw conflict('Finish setting up this account first, or go back.', 'SIGNUP_INCOMPLETE');
+    }
+    res.json(await sessionForRole(req.user, role));
   }),
 );
 
@@ -193,9 +282,13 @@ async function assertPhoneAvailable(user, phone) {
   if (!PHONE_RE.test(phone)) throw badRequest('Enter a valid 10-digit mobile number.', 'INVALID_PHONE');
   if (phone === user.phone) throw badRequest('That is already your number.', 'SAME_PHONE');
 
-  // Unique per role, as at sign-up: being a customer on a number does not stop
-  // you being a helper on it, but two helpers cannot share one.
-  const taken = await User.exists({ phone, role: user.role, _id: { $ne: user._id } });
+  /* A person moves to a new number with all their roles (they share one
+     referral code and balance through the number), so the new number must
+     not belong to anyone else in any role. */
+  const roles = [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER].includes(user.role)
+    ? [ROLES.CUSTOMER, ROLES.HELPER, ROLES.PARTNER]
+    : [user.role];
+  const taken = await User.exists({ phone, role: { $in: roles }, _id: { $ne: user._id } });
   if (taken) throw conflict('Another account already uses this number.', 'PHONE_TAKEN');
 }
 
@@ -245,6 +338,16 @@ router.post(
       // The unique index is the final word if two changes race for one number.
       if (err?.code === 11000) throw conflict('Another account already uses this number.', 'PHONE_TAKEN');
       throw err;
+    }
+
+    // The person's other roles move with them, so their code and balance stay together.
+    if (previous && PERSON_ROLES.includes(req.user.role)) {
+      const siblings = await User.find({ phone: previous, role: { $in: PERSON_ROLES }, _id: { $ne: req.user._id } });
+      for (const other of siblings) {
+        other.phone = phone;
+        other.previousPhones = [...(other.previousPhones || []), { phone: previous, changedAt: new Date() }].slice(-10);
+        await other.save().catch((err) => console.error('[phone] could not move', other.role, err.message));
+      }
     }
 
     await notify(req.user._id, 'PHONE_CHANGED', 'Phone number updated',

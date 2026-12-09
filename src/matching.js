@@ -4,7 +4,7 @@ import { TASK_STATUS, HELPER_APPROVAL, ROLES } from './config.js';
 import { getSettings } from './lib/settings.js';
 import { distanceKm } from './lib/geo.js';
 import { allLocalities } from './lib/localities.js';
-import { closeJobAlerts, notify, notifyMany } from './lib/notify.js';
+import { closeJobAlerts, closeJobAlertsFor, notify, notifyMany } from './lib/notify.js';
 import { mustTransition, transition } from './lib/taskflow.js';
 import { conflict } from './lib/http.js';
 import { EMPTY_WAVE_RECHECK_MS, planSearch, searchTimings, waveDueAt } from './lib/searchPlan.js';
@@ -13,6 +13,7 @@ import { helperNames, logMatching } from './lib/matchLog.js';
 import { notifyAdmins, recordRejection } from './lib/accounts.js';
 import { cancelBooking } from './lib/cancellation.js';
 import { expectedEndAt } from './lib/views.js';
+import { overLimitHelperIds } from './lib/dues.js';
 
 export { searchTimings, planSearch };
 
@@ -43,18 +44,22 @@ export async function findEligibleHelpers(task, { excludeHelperIds = [], mode = 
   const society = task.address?.society;
   if (mode === 'society' && society) query.societies = society;
 
-  const [profiles, busyIds, localities] = await Promise.all([
+  const [profiles, busyIds, localities, owing] = await Promise.all([
     HelperProfile.find(query).populate('userId', 'name phone photoUrl status').lean(),
     // Helpers already committed to something at this hour are not offered more work.
     busyHelperIds(task),
     allLocalities(),
+    // Helpers who owe more than the dues limit get no new work until they pay.
+    getSettings().then(overLimitHelperIds),
   ]);
+  const overLimit = new Set(owing.map(String));
 
   const candidates = [];
   for (const profile of profiles) {
     const user = profile.userId;
     if (!user || user.status !== 'active') continue;
     if (busyIds.has(String(user._id))) continue;
+    if (overLimit.has(String(user._id))) continue;
 
     const km = workAreaDistance(profile, point, localities);
     const offered = new Set(profile.services || []);
@@ -92,29 +97,41 @@ export function workAreaDistance(profile, point, localities = []) {
 }
 
 /** Helpers whose accepted/in-progress job overlaps this task's time window. */
-async function busyHelperIds(task) {
-  const start = new Date(task.scheduledAt);
-  const end = new Date(start.getTime() + (task.durationMins || 60) * 60_000);
-  const window = 30 * 60_000; // treat jobs within half an hour as a clash
+const CLASH_GAP_MS = 30 * 60_000; // jobs closer than half an hour apart count as a clash
+const ACTIVE_STATUSES = [TASK_STATUS.ACCEPTED, TASK_STATUS.IN_PROGRESS, TASK_STATUS.COMPLETION_PENDING];
 
-  const rows = await Task.find({
-    _id: { $ne: task._id },
-    helperId: { $ne: null },
-    status: { $in: [TASK_STATUS.ACCEPTED, TASK_STATUS.IN_PROGRESS, TASK_STATUS.COMPLETION_PENDING] },
-    scheduledAt: { $gte: new Date(start.getTime() - window - 4 * 3600_000), $lte: new Date(end.getTime() + window) },
-  })
-    .select('helperId scheduledAt durationMins')
-    .lean();
-
-  const busy = new Set();
-  for (const row of rows) {
-    const rStart = new Date(row.scheduledAt).getTime();
-    const rEnd = rStart + (row.durationMins || 60) * 60_000;
-    if (rStart < end.getTime() + window && rEnd + window > start.getTime()) {
-      busy.add(String(row.helperId));
-    }
+/** When a job starts and (expected to) end. A job already under way runs at least until now. */
+function jobSpan(job, now = Date.now()) {
+  const start = new Date(job.scheduledAt).getTime();
+  let end = start + (job.durationMins || 60) * 60_000;
+  if (job.status === TASK_STATUS.IN_PROGRESS || job.status === TASK_STATUS.COMPLETION_PENDING) {
+    end = Math.max(end, now); // running late: still busy until it is actually finished
   }
-  return busy;
+  return { start, end };
+}
+
+const overlaps = (a, b) => a.start < b.end + CLASH_GAP_MS && a.end + CLASH_GAP_MS > b.start;
+
+/** Jobs that clash with `task`, held by `helperId` (or by anyone, when it is omitted). */
+async function clashingJobs(task, helperId) {
+  const span = jobSpan(task);
+  const filter = {
+    _id: { $ne: task._id },
+    helperId: helperId || { $ne: null },
+    status: { $in: ACTIVE_STATUSES },
+    // A job under way may have started hours ago; everything else is near this slot.
+    $or: [
+      { status: { $in: [TASK_STATUS.IN_PROGRESS, TASK_STATUS.COMPLETION_PENDING] } },
+      { scheduledAt: { $gte: new Date(span.start - CLASH_GAP_MS - 12 * 3600_000), $lte: new Date(span.end + CLASH_GAP_MS) } },
+    ],
+  };
+  const rows = await Task.find(filter).select('code helperId scheduledAt durationMins status').lean();
+  return rows.filter((row) => overlaps(jobSpan(row), span));
+}
+
+/** Helpers already committed to something at this booking's time. */
+async function busyHelperIds(task) {
+  return new Set((await clashingJobs(task)).map((row) => String(row.helperId)));
 }
 
 /** Moves a freshly created task into SEARCHING and asks for an immediate first wave. */
@@ -388,8 +405,59 @@ async function exhaust(task, reason) {
  *   2. claim the task itself (proves nobody else got there first)
  * If step 2 fails, step 1 is rolled back and the loser is told plainly.
  */
+/**
+ * Taking a job. A helper can only be in one place at a time: while one Accept
+ * is being handled no other can run for the same helper, and a job that
+ * clashes with one they already have is refused — whatever was ringing on
+ * their phone. Once they take a job, requests for clashing jobs stop ringing.
+ */
 export async function acceptJob(taskId, helperId) {
   const now = new Date();
+  // One Accept at a time per helper: two taps on two jobs at the same moment
+  // would otherwise both pass the clash check before either was saved.
+  const locked = await HelperProfile.findOneAndUpdate(
+    { userId: helperId, $or: [{ acceptLockUntil: null }, { acceptLockUntil: { $lt: now } }] },
+    { $set: { acceptLockUntil: new Date(now.getTime() + 15_000) } },
+  );
+  if (!locked) throw conflict('Still taking your other job — try again in a moment.', 'ACCEPT_IN_PROGRESS');
+  try {
+    const wanted = await Task.findById(taskId).select('code scheduledAt durationMins status').lean();
+    if (!wanted) throw conflict('This job is no longer available.', 'REQUEST_NOT_AVAILABLE');
+    const [clash] = await clashingJobs(wanted, helperId);
+    if (clash) {
+      const at = new Date(clash.scheduledAt).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' });
+      throw conflict(`You already have job ${clash.code} at ${at}, so you can't take another at the same time.`, 'TIME_CLASH');
+    }
+    const result = await claimJob(taskId, helperId, now);
+    await withdrawClashingRequests(result.task, helperId);
+    return result;
+  } finally {
+    await HelperProfile.updateOne({ userId: helperId }, { $set: { acceptLockUntil: null } });
+  }
+}
+
+/** After a helper takes a job, the requests still open to them for jobs at the same time are withdrawn. */
+async function withdrawClashingRequests(task, helperId) {
+  try {
+    const open = await JobRequest.find({ helperId, status: { $in: ['SENT', 'EXPIRED'] }, taskId: { $ne: task._id } })
+      .select('taskId').lean();
+    if (!open.length) return;
+    const others = await Task.find({ _id: { $in: open.map((r) => r.taskId) }, status: TASK_STATUS.SEARCHING })
+      .select('scheduledAt durationMins status').lean();
+    const span = jobSpan(task);
+    const clashing = others.filter((t) => overlaps(jobSpan(t), span)).map((t) => t._id);
+    if (!clashing.length) return;
+    await JobRequest.updateMany(
+      { helperId, taskId: { $in: clashing }, status: { $in: ['SENT', 'EXPIRED'] } },
+      { $set: { status: 'CANCELLED', respondedAt: new Date() } },
+    );
+    await closeJobAlertsFor(helperId, clashing);
+  } catch (err) {
+    console.error('[match] withdrawing clashing requests failed', err.message);
+  }
+}
+
+async function claimJob(taskId, helperId, now) {
 
   /*
    * A helper can take the job at any point while it is still being searched

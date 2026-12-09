@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import mongoose from 'mongoose';
 import { LedgerEntry, ReferralEntry, User, nextSequence } from '../models/index.js';
 import { ROLES } from '../config.js';
 import { badRequest, conflict } from './http.js';
@@ -47,7 +48,10 @@ export async function personAccounts(user) {
 
 /** The ids of every account this person holds — what their referral money is summed over. */
 export async function personAccountIds(userOrId) {
-  const user = userOrId?._id ? userOrId : await User.findById(userOrId).select('_id phone role referralCode').lean();
+  // A bare ObjectId also has an `_id` (itself), so test for a real account by
+  // its role — treating an id as an account with no phone summed one role only.
+  const isAccount = userOrId && typeof userOrId === 'object' && 'role' in userOrId && !(userOrId instanceof mongoose.Types.ObjectId);
+  const user = isAccount ? userOrId : await User.findById(userOrId).select('_id phone role referralCode').lean();
   if (!user) return [asId(userOrId)];
   return (await personAccounts(user)).map((a) => asId(a._id));
 }
@@ -182,7 +186,9 @@ export async function checkReferralCode(user, rawCode) {
   }
 
   const windowDays = Number(settings.referral_apply_window_days) || 0;
-  if (windowDays > 0 && user.createdAt && Date.now() - new Date(user.createdAt).getTime() > windowDays * 86_400_000) {
+  // From the person's first account: opening another role later does not make them new.
+  const joinedAt = siblings[0]?.createdAt || user.createdAt;
+  if (windowDays > 0 && joinedAt && Date.now() - new Date(joinedAt).getTime() > windowDays * 86_400_000) {
     throw badRequest('Referral codes can only be used when you first sign up.', 'REFERRAL_WINDOW_CLOSED');
   }
 

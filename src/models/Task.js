@@ -177,6 +177,22 @@ const taskSchema = new mongoose.Schema(
     idempotencyKey: { type: String },
 
     acceptedAt: Date,
+    /**
+     * The helper's trip to the customer: shared only between accepting and
+     * starting the job, and wiped the moment the job starts or ends — never a
+     * history of where a helper has been.
+     */
+    trip: {
+      startedAt: Date,
+      arrivedAt: Date,
+      location: {
+        lat: Number,
+        lng: Number,
+        accuracy: Number,
+        heading: Number,
+        at: Date,
+      },
+    },
     startedAt: Date,
     completionRequestedAt: Date,
     completedAt: Date,

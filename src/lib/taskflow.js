@@ -28,6 +28,9 @@ export async function transition(taskId, from, to, options = {}) {
 
   const update = { $set: { status: to, ...set } };
   if (unset) update.$unset = unset;
+  // Live location is only ever for the trip to the customer. Any move out of
+  // ACCEPTED (started, cancelled, handed back) wipes it.
+  if (to !== 'ACCEPTED') update.$unset = { ...(update.$unset || {}), trip: '' };
   // A cancelled booking's codes stop working with it — they can never start or close it (UC-C17).
   if (to === 'CANCELLED' || to === 'EXPIRED') {
     update.$unset = { ...(update.$unset || {}), 'startOtp.code': '', 'completionOtp.code': '' };

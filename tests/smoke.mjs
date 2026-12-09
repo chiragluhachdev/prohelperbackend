@@ -1536,7 +1536,10 @@ ok('a helper cannot take another helper\'s number', helperTaken.status === 409 &
 const crossRole = await api('/api/auth/phone/request', {
   method: 'POST', token: customerToken, body: { phone: PHONE.helperB },
 });
-ok('a customer may use a number that belongs to a helper account', crossRole.sent === true, JSON.stringify(crossRole.error));
+// One number is one person (their roles share a referral code and balance),
+// so moving onto someone else's number in any role is refused.
+ok('a customer cannot move onto a number another person uses as a helper',
+  crossRole.status === 409 && crossRole.error?.code === 'PHONE_TAKEN', JSON.stringify(crossRole.error));
 
 const sent = await api('/api/auth/phone/request', {
   method: 'POST', token: customerToken, body: { phone: newCustomerPhone },

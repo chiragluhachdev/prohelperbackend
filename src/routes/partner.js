@@ -86,7 +86,7 @@ router.get(
       .lean();
 
     // Get redemption requests
-    const redemptions = await RedemptionRequest.find({ userId: req.user._id })
+    const redemptions = await RedemptionRequest.find({ userId: { $in: ids } })
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();

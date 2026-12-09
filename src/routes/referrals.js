@@ -48,7 +48,10 @@ router.get(
     const sum = (types) => round2(rows.filter((r) => types.includes(r.type)).reduce((t, r) => t + r.amount, 0));
     const earned = sum(REFERRAL_EARNING_TYPES);
     const windowDays = Number(settings.referral_apply_window_days) || 0;
-    const withinWindow = !windowDays || Date.now() - new Date(req.user.createdAt).getTime() <= windowDays * 86_400_000;
+    // Measured from when the PERSON joined (their first account), not from a
+    // role they opened later — a partner who starts booking is not new.
+    const joinedAt = accounts[0]?.createdAt || req.user.createdAt;
+    const withinWindow = !windowDays || Date.now() - new Date(joinedAt).getTime() <= windowDays * 86_400_000;
 
     res.json({
       code,
@@ -71,8 +74,8 @@ router.get(
       totals: {
         referrals: rows.filter((r) => REFERRAL_POINT_TYPES.includes(r.type)).length,
         earned,
-        // Spent on bookings or dues, less anything a cancelled booking gave back.
-        used: round2(-sum(['BOOKING_REDEMPTION', 'DUES_SETTLEMENT', 'BOOKING_REFUND'])),
+        // Everything taken out, in any role: bookings, dues, payouts (less refunds).
+        used: round2(earned - balance),
         available: balance,
       },
       history: rows.map((r) => ({

@@ -132,6 +132,17 @@ export const DEFAULT_SETTINGS = {
   helper_commission_type: 'percent', // percent | flat
   helper_commission_percent: 15,  // deducted from the helper's gross
   helper_commission_flat: 0,      // used when the type is flat
+  /**
+   * Helpers paying what they owe from cash jobs. They pay to this UPI ID (shown
+   * with a QR code in the app) and tap "I've paid"; an admin confirms it.
+   */
+  dues_upi_id: '',
+  dues_upi_name: 'Pro Helper',
+  /**
+   * Once a helper owes more than this, they get no new job requests until they
+   * pay below it (jobs already accepted carry on). 0 = no limit.
+   */
+  dues_limit: 0,
   currency: 'INR',
   /**
    * Locality pricing (UC-C43): where the extra goes when a locality is priced

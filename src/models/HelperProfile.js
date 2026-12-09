@@ -25,6 +25,11 @@ const helperProfileSchema = new mongoose.Schema(
     kycVerifiedAt: { type: Date },
 
     // --- what the admin gates on ---
+    /**
+     * Held for a moment while an Accept is being processed, so two jobs at
+     * the same time tapped together cannot both be taken.
+     */
+    acceptLockUntil: { type: Date, default: null },
     approvalStatus: {
       type: String,
       enum: Object.values(HELPER_APPROVAL),

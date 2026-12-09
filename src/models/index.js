@@ -15,6 +15,7 @@ export { Setting } from './Setting.js';
 export { AuditLog } from './AuditLog.js';
 export { Otp } from './Otp.js';
 export { RedemptionRequest } from './RedemptionRequest.js';
+export { DuesPaymentRequest } from './DuesPaymentRequest.js';
 export { Rejection } from './Rejection.js';
 export { Payment, PaymentEvent } from './Payment.js';
 export { PromoCode, PromoRedemption } from './PromoCode.js';

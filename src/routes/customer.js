@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { distanceKm } from '../lib/geo.js';
 import { checkCustomerSignup } from '../lib/signup.js';
 import { Address, HelperProfile, Payment, Rating, Service, Task, TaskEvent, User } from '../models/index.js';
 import { ROLES, TASK_STATUS } from '../config.js';
@@ -553,6 +554,40 @@ router.post(
     await logSearchStarted(updated, await getSettings(), 'Search restarted by the customer');
 
     res.json({ task: serializeTask(updated) });
+  }),
+);
+
+/**
+ * GET /api/customer/tasks/:id/live — where the helper is on their way here.
+ * Only while the job is accepted and not started; a position older than two
+ * minutes is flagged, since the helper's app only sends it while open.
+ */
+router.get(
+  '/tasks/:id/live',
+  wrap(async (req, res) => {
+    const task = await Task.findOne({ _id: req.params.id, customerId: req.user._id })
+      .select('status address trip helperId')
+      .populate('helperId', 'name photoUrl')
+      .lean();
+    if (!task) throw notFound('Booking not found.');
+    const dest = task.address?.lat != null ? { lat: task.address.lat, lng: task.address.lng } : null;
+    const loc = task.status === TASK_STATUS.ACCEPTED ? task.trip?.location : null;
+    const at = loc?.at ? new Date(loc.at) : null;
+    const km = loc && dest ? distanceKm(loc, dest) : null;
+    res.json({
+      status: task.status,
+      sharing: !!loc,
+      onTheWay: task.status === TASK_STATUS.ACCEPTED && !!task.trip?.startedAt,
+      arrived: !!task.trip?.arrivedAt,
+      helper: loc ? { lat: loc.lat, lng: loc.lng, accuracy: loc.accuracy ?? null, heading: loc.heading ?? null, at } : null,
+      helperName: (task.helperId?.name || '').split(' ')[0] || '',
+      destination: dest,
+      distanceKm: km != null ? Math.round(km * 10) / 10 : null,
+      // A rough guide in city traffic (~18 km/h on two wheels), not a promise.
+      etaMins: km != null ? Math.max(1, Math.round((km / 18) * 60)) : null,
+      stale: at ? Date.now() - at.getTime() > 2 * 60_000 : false,
+      updatedAt: at,
+    });
   }),
 );
 

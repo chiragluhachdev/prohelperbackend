@@ -25,6 +25,9 @@ import { allLocalities, fallbackText, invalidateLocalities, localityPrice } from
 import { ensureReferralCode, personAccountIds, referralBalance } from '../lib/referral.js';
 // Sign-ups still being filled in are not accounts yet: lists and counts skip them.
 import { COMPLETE } from '../lib/signup.js';
+import { recordDuesPayment } from '../lib/dues.js';
+import { helperDues } from '../lib/wallet.js';
+import { DuesPaymentRequest } from '../models/index.js';
 
 const router = Router();
 router.use(authenticate, requireAdmin);
@@ -2494,6 +2497,117 @@ router.get(
       total,
       ...pg,
     });
+  }),
+);
+
+/* ---------------------------------------------------- helper dues payments */
+
+/** GET /api/admin/dues-payments?status= — helpers' "I've paid" reports. */
+router.get(
+  '/dues-payments',
+  wrap(async (req, res) => {
+    const filter = {};
+    if (['PENDING', 'APPROVED', 'REJECTED'].includes(req.query.status)) filter.status = req.query.status;
+    const pg = pageOf(req.query, 50);
+    const [rows, total] = await Promise.all([
+      DuesPaymentRequest.find(filter)
+        .populate('helperId', 'name phone')
+        .populate('processedBy', 'name')
+        .sort({ status: 1, createdAt: -1 })
+        .skip(pg.skip)
+        .limit(pg.limit)
+        .lean(),
+      DuesPaymentRequest.countDocuments(filter),
+    ]);
+    // What each helper owes right now, so the admin sees the request in context.
+    const owedBy = new Map();
+    for (const r of rows) {
+      const id = String(r.helperId?._id || r.helperId);
+      if (!owedBy.has(id)) owedBy.set(id, await helperDues(id));
+    }
+    res.json({
+      requests: rows.map((r) => ({
+        id: String(r._id),
+        helper: r.helperId ? { id: String(r.helperId._id), name: r.helperId.name || '', phone: r.helperId.phone || '' } : null,
+        owedNow: owedBy.get(String(r.helperId?._id || r.helperId)) ?? 0,
+        amount: round(r.amount),
+        approvedAmount: r.approvedAmount != null ? round(r.approvedAmount) : null,
+        method: r.method,
+        reference: r.reference,
+        status: r.status,
+        rejectionReason: r.rejectionReason,
+        processedBy: r.processedBy?.name || '',
+        createdAt: r.createdAt,
+        processedAt: r.processedAt,
+      })),
+      pending: await DuesPaymentRequest.countDocuments({ status: 'PENDING' }),
+      total,
+      ...pg,
+    });
+  }),
+);
+
+/**
+ * PUT /api/admin/dues-payments/:id { status: APPROVED | REJECTED, amount?, reason? }
+ * Approving takes the confirmed amount (all, or the part that really arrived)
+ * off the helper's dues as one ledger row. Rejecting changes nothing.
+ */
+router.put(
+  '/dues-payments/:id',
+  wrap(async (req, res) => {
+    const { status } = req.body;
+    if (!['APPROVED', 'REJECTED'].includes(status)) throw badRequest('Choose approve or reject.', 'INVALID_STATUS');
+    const reason = String(req.body.reason || '').trim().slice(0, 300);
+
+    // Claim the request first, so two admins (or a double click) cannot both approve it.
+    const request = await DuesPaymentRequest.findOneAndUpdate(
+      { _id: req.params.id, status: 'PENDING' },
+      { $set: { status: 'PROCESSING_LOCK' } },
+      { new: false },
+    );
+    if (!request) {
+      const exists = await DuesPaymentRequest.exists({ _id: req.params.id });
+      throw exists ? conflict('This payment has already been reviewed.', 'ALREADY_REVIEWED') : notFound('Payment not found.');
+    }
+    const before = request.toObject();
+    try {
+      const update = { status, processedBy: req.user._id, processedAt: new Date() };
+      let paid = 0;
+      let owedAfter = null;
+      if (status === 'APPROVED') {
+        const amount = req.body.amount != null && req.body.amount !== '' ? round(Number(req.body.amount)) : request.amount;
+        if (!(amount > 0)) throw badRequest('Enter the amount you received.', 'INVALID_AMOUNT');
+        const result = await recordDuesPayment(request.helperId, amount, {
+          source: 'ADMIN',
+          note: `Paid to Pro Helper${request.method === 'CASH' ? ' in cash' : ' by UPI'}${request.reference ? ` — ${request.reference}` : ''}`,
+          ref: `dues-request:${request._id}`,
+        });
+        if (!result.entry) throw conflict('This helper does not owe anything now.', 'NOTHING_OWED');
+        paid = result.paid;
+        owedAfter = result.owedAfter;
+        update.approvedAmount = paid;
+        update.ledgerEntryId = result.entry._id;
+      } else {
+        update.rejectionReason = reason;
+      }
+      const saved = await DuesPaymentRequest.findByIdAndUpdate(request._id, { $set: update }, { new: true });
+
+      if (status === 'APPROVED') {
+        await notify(request.helperId, 'DUES_PAYMENT_APPROVED', 'Payment received',
+          `₹${paid} has been taken off what you owe Pro Helper.${owedAfter > 0 ? ` You still owe ₹${owedAfter}.` : ' You are all clear.'}`,
+          { amount: String(paid), owed: String(owedAfter ?? 0) });
+      } else {
+        await notify(request.helperId, 'DUES_PAYMENT_REJECTED', 'Payment not confirmed',
+          `We could not confirm your payment of ₹${request.amount}.${reason ? ` ${reason}` : ''} Please contact support.`,
+          { amount: String(request.amount), reason });
+      }
+      await audit(req, { action: `DUES_PAYMENT_${status}`, entity: 'DuesPaymentRequest', entityId: request._id, before, after: saved.toObject(), reason });
+      res.json({ ok: true, paid, owedAfter });
+    } catch (err) {
+      // Put it back for review if anything went wrong.
+      await DuesPaymentRequest.updateOne({ _id: request._id, status: 'PROCESSING_LOCK' }, { $set: { status: 'PENDING' } });
+      throw err;
+    }
   }),
 );
 

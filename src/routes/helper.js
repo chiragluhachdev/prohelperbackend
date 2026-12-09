@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { istDayStart } from '../lib/time.js';
+import { distanceKm as distanceKm_ } from '../lib/geo.js';
+import { duesStatus } from '../lib/dues.js';
+import { DuesPaymentRequest } from '../models/index.js';
 import { markSignupComplete } from '../lib/signup.js';
 import {
   HelperDocument, HelperProfile, JobRequest, LedgerEntry,
@@ -428,8 +431,11 @@ router.get(
         .limit(5),
     ]);
 
+    const dues = await duesStatus(req.user._id, await getSettings());
     res.json({
       greetingName: req.user.name || 'there',
+      // What they owe, and whether it has stopped new job requests.
+      dues,
       isOnline: req.profile.isOnline,
       dnd: req.profile.dnd,
       approvalStatus: req.profile.approvalStatus,
@@ -490,6 +496,11 @@ router.post(
   '/requests/:taskId/accept',
   requireApproved,
   wrap(async (req, res) => {
+    // A request sent before they went over the dues limit cannot be taken now.
+    const dues = await duesStatus(req.user._id, await getSettings());
+    if (dues.overLimit) {
+      throw conflict(`You owe Pro Helper ₹${dues.owed}. Pay below ₹${dues.limit} to take new jobs.`, 'DUES_LIMIT_REACHED');
+    }
     const { task } = await acceptJob(req.params.taskId, req.user._id);
     const populated = await Task.findById(task._id).populate('customerId', 'name phone photoUrl');
     res.json({ task: serializeTask(populated, { audience: 'helper' }) });
@@ -620,6 +631,80 @@ router.post(
     await notify(task.customerId, 'TASK_STARTED', 'Work started',
       `Your helper has started ${task.code}.`, { taskId: String(task._id), code: task.code });
     res.json({ task: serializeTask(task, { audience: 'helper' }) });
+  }),
+);
+
+/* ------------------------------------------------------------ live location */
+
+const ARRIVED_KM = 0.15; // within 150 m of the address counts as arrived
+
+/** Reads a coordinate pair from the app, or null when it is not a real one. */
+function readPoint(body) {
+  const lat = Number(body?.lat);
+  const lng = Number(body?.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  const accuracy = Number(body?.accuracy);
+  const heading = Number(body?.heading);
+  return {
+    lat, lng,
+    accuracy: Number.isFinite(accuracy) ? Math.round(accuracy) : undefined,
+    heading: Number.isFinite(heading) && heading >= 0 ? Math.round(heading) : undefined,
+    at: new Date(),
+  };
+}
+
+/**
+ * POST /api/helper/jobs/:id/location { lat, lng, accuracy?, heading? } — the
+ * helper's phone reporting where they are while on the way. The first one
+ * starts the trip (and tells the customer); being within 150 m of the address
+ * tells the customer the helper has arrived. Only for a job they hold that has
+ * not started.
+ */
+router.post(
+  '/jobs/:id/location',
+  requireApproved,
+  wrap(async (req, res) => {
+    const point = readPoint(req.body);
+    if (!point) throw badRequest('That location is not valid.', 'INVALID_LOCATION');
+    const task = await Task.findOne({ _id: req.params.id, helperId: req.user._id }).select('status code customerId address trip').lean();
+    if (!task) throw notFound('Job not found.');
+    if (task.status !== TASK_STATUS.ACCEPTED) {
+      // Started or finished: the phone should stop sharing.
+      return res.json({ sharing: false, status: task.status });
+    }
+
+    const first = !task.trip?.startedAt;
+    const dest = task.address?.lat != null ? { lat: task.address.lat, lng: task.address.lng } : null;
+    const distanceKm = dest ? distanceKm_(point, dest) : null;
+    const arrived = distanceKm != null && distanceKm <= ARRIVED_KM && !task.trip?.arrivedAt;
+
+    const set = { 'trip.location': point };
+    if (first) set['trip.startedAt'] = point.at;
+    if (arrived) set['trip.arrivedAt'] = point.at;
+    const updated = await Task.updateOne({ _id: task._id, helperId: req.user._id, status: TASK_STATUS.ACCEPTED }, { $set: set });
+    if (!updated.modifiedCount) return res.json({ sharing: false });
+
+    const name = (req.user.name || '').split(' ')[0] || 'Your helper';
+    if (first) {
+      await notify(task.customerId, 'HELPER_ON_THE_WAY', 'Helper on the way',
+        `${name} is on the way for ${task.code}. Track them live in the app.`,
+        { taskId: String(task._id), code: task.code, helperName: name });
+    }
+    if (arrived) {
+      await notify(task.customerId, 'HELPER_ARRIVED', 'Helper has arrived',
+        `${name} has reached your address for ${task.code}.`,
+        { taskId: String(task._id), code: task.code, helperName: name });
+    }
+    res.json({ sharing: true, distanceKm: distanceKm != null ? Math.round(distanceKm * 100) / 100 : null, arrived: !!(arrived || task.trip?.arrivedAt) });
+  }),
+);
+
+/** POST /api/helper/jobs/:id/location/stop — the helper stopped sharing (or reached the door). */
+router.post(
+  '/jobs/:id/location/stop',
+  wrap(async (req, res) => {
+    await Task.updateOne({ _id: req.params.id, helperId: req.user._id }, { $unset: { 'trip.location': '' } });
+    res.json({ sharing: false });
   }),
 );
 
@@ -961,6 +1046,81 @@ router.get(
   '/wallet',
   wrap(async (req, res) => {
     res.json(await walletStatement(req.user._id));
+  }),
+);
+
+/* ----------------------------------------------------------- paying dues */
+
+const publicDuesRequest = (r) => ({
+  id: String(r._id),
+  amount: round2(r.amount),
+  approvedAmount: r.approvedAmount != null ? round2(r.approvedAmount) : null,
+  method: r.method,
+  reference: r.reference || '',
+  status: r.status,
+  rejectionReason: r.rejectionReason || '',
+  createdAt: r.createdAt,
+  processedAt: r.processedAt || null,
+});
+
+/**
+ * GET /api/helper/dues — what they owe, where to pay it, and the payments
+ * they have reported that are waiting for (or have had) an admin's check.
+ */
+router.get(
+  '/dues',
+  wrap(async (req, res) => {
+    const settings = await getSettings();
+    const [status, requests] = await Promise.all([
+      duesStatus(req.user._id, settings),
+      DuesPaymentRequest.find({ helperId: req.user._id }).sort({ createdAt: -1 }).limit(30).lean(),
+    ]);
+    const pending = round2(requests.filter((r) => r.status === 'PENDING').reduce((t, r) => t + r.amount, 0));
+    res.json({
+      ...status,
+      pending,
+      // What they can still report as paid: owed, less what is already waiting.
+      payable: Math.max(0, round2(status.owed - pending)),
+      upiId: settings.dues_upi_id || '',
+      upiName: settings.dues_upi_name || 'Pro Helper',
+      requests: requests.map(publicDuesRequest),
+    });
+  }),
+);
+
+/**
+ * POST /api/helper/dues/payments { amount, method, reference } — "I've paid".
+ * Nothing comes off the dues yet: an admin confirms the money arrived first.
+ */
+router.post(
+  '/dues/payments',
+  wrap(async (req, res) => {
+    const amount = round2(Number(req.body.amount));
+    const method = req.body.method === 'CASH' ? 'CASH' : 'UPI';
+    const reference = String(req.body.reference || '').trim().slice(0, 60);
+    if (!(amount > 0)) throw badRequest('Enter the amount you paid.', 'INVALID_AMOUNT');
+    if (method === 'UPI' && reference.length < 4) {
+      throw badRequest('Enter the UPI transaction ID (UTR) from your payment app.', 'REFERENCE_REQUIRED');
+    }
+
+    const { owed } = await duesStatus(req.user._id, await getSettings());
+    const waiting = await DuesPaymentRequest.find({ helperId: req.user._id, status: 'PENDING' }).select('amount reference').lean();
+    const pending = round2(waiting.reduce((t, r) => t + r.amount, 0));
+    if (owed <= 0) throw conflict('You do not owe Pro Helper anything right now.', 'NOTHING_OWED');
+    if (amount > round2(owed - pending)) {
+      throw badRequest(
+        pending > 0
+          ? `You owe ₹${owed} and ₹${pending} is already waiting to be confirmed, so you can report up to ₹${round2(owed - pending)}.`
+          : `You owe ₹${owed} — you cannot report more than that.`,
+        'AMOUNT_TOO_HIGH',
+      );
+    }
+    if (reference && waiting.some((r) => r.reference === reference)) {
+      throw conflict('That transaction ID has already been sent.', 'DUPLICATE_REFERENCE');
+    }
+
+    const request = await DuesPaymentRequest.create({ helperId: req.user._id, amount, method, reference });
+    res.status(201).json({ request: publicDuesRequest(request.toObject()) });
   }),
 );
 
