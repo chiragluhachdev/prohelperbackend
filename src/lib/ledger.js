@@ -47,14 +47,16 @@ export function publicEntry(e) {
 
 /** Rolls the helper's rows up into the numbers the Earnings screen shows. */
 export async function earningsSummary(userId) {
+  // Earnings are jobs and admin adjustments. A PAYOUT is money moving, not
+  // earning: it counts as paid out only once Pro Helper has really sent it.
   const [agg] = await LedgerEntry.aggregate([
-    { $match: { userId, type: { $in: ['JOB_EARNING', 'ADJUSTMENT', 'PAYOUT'] } } },
+    { $match: { userId, type: { $in: ['JOB_EARNING', 'ADJUSTMENT', 'PAYOUT'] }, status: { $ne: 'REVERSED' } } },
     {
       $group: {
         _id: null,
-        credits: { $sum: { $cond: [{ $eq: ['$direction', 'CREDIT'] }, '$amount', 0] } },
-        debits: { $sum: { $cond: [{ $eq: ['$direction', 'DEBIT'] }, '$amount', 0] } },
-        paid: { $sum: { $cond: [{ $eq: ['$type', 'PAYOUT'] }, '$amount', 0] } },
+        credits: { $sum: { $cond: [{ $and: [{ $ne: ['$type', 'PAYOUT'] }, { $eq: ['$direction', 'CREDIT'] }] }, '$amount', 0] } },
+        debits: { $sum: { $cond: [{ $and: [{ $ne: ['$type', 'PAYOUT'] }, { $eq: ['$direction', 'DEBIT'] }] }, '$amount', 0] } },
+        paid: { $sum: { $cond: [{ $and: [{ $eq: ['$type', 'PAYOUT'] }, { $eq: ['$source', 'ADMIN'] }] }, '$amount', 0] } },
       },
     },
   ]);

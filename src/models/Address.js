@@ -11,6 +11,8 @@ const addressSchema = new mongoose.Schema(
     label: { type: String, default: 'Home' },
     /** Which serviced society this address sits in — what matching keys off. */
     society: { type: String, default: '', index: true },
+    /** The flat type within the society (2 BHK…), when the society prices by it. */
+    group: { type: String, default: '' },
     line1: { type: String, required: true },
     line2: { type: String, default: '' },
     landmark: { type: String, default: '' },

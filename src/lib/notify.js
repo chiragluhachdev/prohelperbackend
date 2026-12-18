@@ -14,6 +14,14 @@ const PUSHED = new Set([
   // The completion code has to reach the customer while the helper is standing there (UC-C17),
   // and these are things someone has to act on now.
   'COMPLETION_OTP', 'TASK_OVERDUE', 'BOOKING_CANCELLED', 'HELPER_CANCELLED', 'RATE_HELPER', 'RATE_CUSTOMER', 'ACCOUNT_BLOCKED',
+  // A helper's application: approved, turned down, or sent back to fix — they are waiting on it.
+  'ACCOUNT_APPROVED', 'ACCOUNT_REJECTED', 'CORRECTION_REQUESTED',
+  // Money someone is waiting to hear about.
+  'WITHDRAWAL_PAID', 'WITHDRAWAL_REJECTED', 'DUES_PAYMENT_APPROVED', 'DUES_PAYMENT_REJECTED', 'ADJUSTMENT_POSTED', 'PAYOUT_SETTLED',
+  // The customer watching for their helper.
+  'HELPER_ON_THE_WAY', 'HELPER_ARRIVED', 'JOB_REASSIGNED', 'JOB_ASSIGNED',
+  // A new service a helper can add to what they do.
+  'NEW_SERVICE',
 ]);
 
 async function pushTo(userIds, type, title, body, data) {

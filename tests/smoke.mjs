@@ -479,19 +479,22 @@ ok('a second booking does not pay the reward again',
 // Helper: pay dues from the referral balance — here only part of them.
 const duesNow = (await api('/api/helper/wallet', { token: winnerToken })).owedToPlatform;
 const settledRef = await api('/api/referrals/settle', { method: 'POST', token: winnerToken });
+// Settling takes what the referral balance can cover — all of it, or all that is owed.
+const canSettle = r2(Math.min(helperRewarded.balance, duesNow));
 ok('a helper pays what they can of their dues from referral balance',
-  settledRef.settled === 20 && settledRef.referralBalance === r2(helperRewarded.balance - 20) &&
-  settledRef.owedToPlatform === r2(duesNow - 20),
+  settledRef.settled === canSettle && settledRef.fromReferral === canSettle &&
+  settledRef.referralBalance === r2(helperRewarded.balance - canSettle) &&
+  settledRef.owedToPlatform === r2(duesNow - canSettle),
   JSON.stringify(settledRef));
 ok('with nothing left to spend, settling again is refused',
-  (await api('/api/referrals/settle', { method: 'POST', token: winnerToken })).error?.code === 'NO_REFERRAL_BALANCE');
+  (await api('/api/referrals/settle', { method: 'POST', token: winnerToken })).error?.code === 'NOTHING_TO_SETTLE');
 ok('customers cannot settle dues', (await api('/api/referrals/settle', { method: 'POST', token: friendToken })).status === 403);
 const walletAfterSettle = await api('/api/helper/wallet', { token: winnerToken });
-ok('the wallet shows the smaller amount still owed', walletAfterSettle.owedToPlatform === r2(duesNow - 20),
+ok('the wallet shows the smaller amount still owed', walletAfterSettle.owedToPlatform === r2(duesNow - canSettle),
   JSON.stringify({ owed: walletAfterSettle.owedToPlatform }));
 const financeAfterSettle = await api('/api/admin/finance', { token: adminToken });
 ok('and so does admin finance',
-  financeAfterSettle.commissionOwed?.find((h) => h.helperId === winnerId)?.amount === r2(duesNow - 20),
+  financeAfterSettle.commissionOwed?.find((h) => h.helperId === winnerId)?.amount === r2(duesNow - canSettle),
   JSON.stringify(financeAfterSettle.commissionOwed?.find((h) => h.helperId === winnerId)));
 
 // Customer: spend referral balance on a booking.
@@ -2214,8 +2217,9 @@ ok('once that person\'s first booking is done, the partner gets the configured c
   JSON.stringify({ balance: partnerAfter.balance, totals: partnerAfter.totals, top: partnerAfter.ledger?.[0] }));
 ok('and it is a wallet transaction, with its own id', Boolean(partnerAfter.ledger?.[0]?.id), JSON.stringify(partnerAfter.ledger?.[0]));
 
-const partnerRedeem = await api('/api/partner/redeem', { method: 'POST', token: partnerToken, body: { amount: 75, paymentDetails: 'guard@upi' } });
-ok('a partner can ask for their earnings', partnerRedeem.success === true && partnerRedeem.balance === 0, JSON.stringify(partnerRedeem.error));
+// Withdraw everything: the money is held at once, so the balance drops to nothing.
+const partnerRedeem = await api('/api/partner/redeem', { method: 'POST', token: partnerToken, body: { amount: partnerAfter.balance, paymentDetails: 'guard@upi' } });
+ok('a partner can ask for their earnings', partnerRedeem.success === true && partnerRedeem.balance === 0, JSON.stringify(partnerRedeem.error ?? partnerRedeem));
 const tooMuch = await api('/api/partner/redeem', { method: 'POST', token: partnerToken, body: { amount: 500, paymentDetails: 'guard@upi' } });
 ok('but never more than they have', tooMuch.error?.code === 'INSUFFICIENT_BALANCE', JSON.stringify(tooMuch.error));
 

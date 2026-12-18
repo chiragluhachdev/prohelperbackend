@@ -5,57 +5,93 @@ import { TASK_STATUS } from '../config.js';
 const round2 = (n) => Math.round((n || 0) * 100) / 100;
 
 /**
- * What the platform owes a helper, as ledger rows:
- *  - the earning on a job paid online (the platform took the money), and
- *  - a customer's referral credit on a cash job (the helper was handed less).
+ * What the platform owes a helper, as open ledger rows:
+ *  - the earning on a job paid online (the platform took the money),
+ *  - a customer's referral credit on a cash job (the helper was handed less),
+ *  - money an admin added to their account (an ADJUSTMENT credit),
+ * less PAYOUT rows — money already sent to them, or used to pay their dues.
  * A cash job's own earning is not one of them — the helper already has it —
  * and bookings closed before payment modes existed posted their earnings
  * unsettled, so "unsettled" alone would wrongly read as a payout due.
  */
-export const PAYOUT_MATCH = { type: { $in: ['JOB_EARNING', 'REFERRAL_CREDIT'] }, settled: false };
+export const PAYOUT_MATCH = {
+  settled: false,
+  $or: [
+    { type: { $in: ['JOB_EARNING', 'REFERRAL_CREDIT', 'PAYOUT'] } },
+    { type: 'ADJUSTMENT', direction: 'CREDIT' },
+  ],
+};
 export const PAYOUT_STAGES = [
   { $lookup: { from: Task.collection.name, localField: 'taskId', foreignField: '_id', as: 'task' } },
-  { $match: { $or: [{ type: 'REFERRAL_CREDIT' }, { 'task.paymentMode': 'ONLINE' }] } },
+  { $match: { $or: [{ type: { $ne: 'JOB_EARNING' } }, { 'task.paymentMode': 'ONLINE' }] } },
 ];
+/** PAYOUT rows take money off what is due; everything else in PAYOUT_MATCH adds to it. */
+export const SIGNED_PAYOUT = { $cond: [{ $eq: ['$type', 'PAYOUT'] }, { $multiply: ['$amount', -1] }, '$amount'] };
 
 /**
- * What a helper owes the platform: the platform's share of cash they collected,
- * less anything already paid toward it from their referral balance. Both kinds
- * of row are closed together once the rest is collected.
+ * What a helper owes the platform: the platform's share of cash they
+ * collected, plus anything an admin deducted (an ADJUSTMENT debit), less
+ * whatever has been paid toward it. All of them are closed together once the
+ * rest is collected.
  */
-export const DUES_MATCH = { type: { $in: ['PLATFORM_COMMISSION', 'DUES_PAYMENT'] }, settled: false };
+export const DUES_MATCH = {
+  settled: false,
+  $or: [
+    { type: { $in: ['PLATFORM_COMMISSION', 'DUES_PAYMENT'] } },
+    { type: 'ADJUSTMENT', direction: 'DEBIT' },
+  ],
+};
 export const SIGNED_DUES = { $cond: [{ $eq: ['$type', 'DUES_PAYMENT'] }, { $multiply: ['$amount', -1] }, '$amount'] };
 
 export const asId = (id) => (id instanceof mongoose.Types.ObjectId ? id : new mongoose.Types.ObjectId(String(id)));
 
-/** A helper's ledger rows for money the platform still has to pay them. */
+/** A helper's open ledger rows for money the platform still has to pay them, each with its signed amount. */
 export async function openPayoutEntries(userId) {
   return LedgerEntry.aggregate([
     { $match: { userId: asId(userId), ...PAYOUT_MATCH } },
     ...PAYOUT_STAGES,
-    { $project: { _id: 1, amount: 1 } },
+    { $project: { _id: 1, amount: 1, type: 1, signed: SIGNED_PAYOUT } },
   ]);
 }
 
-/** What a helper owes the platform right now, net of referral payments. */
-export async function helperDues(userId) {
+/** The open payout rows added up, not clamped — a race check needs to see below zero. */
+export async function rawPayoutDue(userId) {
+  const rows = await openPayoutEntries(userId);
+  return round2(rows.reduce((sum, e) => sum + e.signed, 0));
+}
+
+/** The open dues rows added up, not clamped. */
+export async function rawDues(userId) {
   const [row] = await LedgerEntry.aggregate([
     { $match: { userId: asId(userId), ...DUES_MATCH } },
     { $group: { _id: null, total: { $sum: SIGNED_DUES } } },
   ]);
-  return Math.max(0, round2(row?.total));
+  return round2(row?.total);
+}
+
+/** What a helper owes the platform right now, net of anything paid toward it. */
+export async function helperDues(userId) {
+  return Math.max(0, await rawDues(userId));
 }
 
 /**
  * Where a helper stands with the platform right now.
- *  - payoutDue: online-paid jobs the platform still has to pay them for
- *  - owedToPlatform: cash they collected that is the platform's share
+ *  - payoutDue: what the platform still has to pay them
+ *  - owedToPlatform: what they still have to pay the platform
  *  - balance: the two netted — negative means the helper owes
  */
 export async function helperBalances(userId) {
-  const [payout, owedToPlatform] = await Promise.all([openPayoutEntries(userId), helperDues(userId)]);
-  const payoutDue = round2(payout.reduce((sum, e) => sum + e.amount, 0));
+  const [payout, owed] = await Promise.all([rawPayoutDue(userId), rawDues(userId)]);
+  const payoutDue = Math.max(0, payout);
+  const owedToPlatform = Math.max(0, owed);
   return { payoutDue, owedToPlatform, balance: round2(payoutDue - owedToPlatform) };
+}
+
+/** A DUES_PAYMENT row, sorted by where the money came from. */
+export function duesPaymentSource(e) {
+  if (String(e.ref || '').startsWith('net:')) return 'PAYOUT';
+  if (e.source === 'REFERRAL' || /referral/i.test(e.note || '')) return 'REFERRAL';
+  return 'PAID';
 }
 
 /**
@@ -67,8 +103,8 @@ export async function helperBalances(userId) {
  *  commission   the platform's share of that
  *  adjustments  anything an admin added or took off, signed
  *  paid         money already in their hands: cash jobs, and payouts sent
- *  payable      what the platform still owes them
- *  outstanding  what they owe the platform, from cash they collected
+ *  payable      what the platform still owes them (admin credits included)
+ *  outstanding  what they owe the platform (admin deductions included)
  */
 export async function helperEarnings(userId) {
   const uid = asId(userId);
@@ -97,15 +133,20 @@ export async function helperEarnings(userId) {
     },
   ]);
 
-  // Paid: a cash job (the customer handed it over), a payout the platform has
-  // settled, or a payout row written by hand.
+  // Paid: a cash job (the customer handed it over), or money Pro Helper sent them.
   const [paid] = await LedgerEntry.aggregate([
-    { $match: { userId: uid, type: { $in: ['JOB_EARNING', 'PAYOUT'] } } },
+    { $match: { userId: uid, type: { $in: ['JOB_EARNING', 'PAYOUT'] }, status: { $ne: 'REVERSED' } } },
     { $lookup: { from: Task.collection.name, localField: 'taskId', foreignField: '_id', as: 'task' } },
     { $addFields: { mode: { $first: '$task.paymentMode' } } },
-    { $match: { $or: [{ type: 'PAYOUT' }, { mode: 'CASH' }, { settled: true }] } },
+    { $match: { $or: [{ type: 'PAYOUT', source: 'ADMIN' }, { type: 'JOB_EARNING', mode: 'CASH' }] } },
     { $group: { _id: null, total: { $sum: '$amount' } } },
   ]);
+
+  // Money that has moved between the helper and Pro Helper, either way.
+  const moved = await LedgerEntry.find({
+    userId: uid, type: { $in: ['DUES_PAYMENT', 'PAYOUT'] }, status: { $ne: 'REVERSED' },
+  }).select('type source ref note amount').lean();
+  const add = (pick) => round2(moved.filter(pick).reduce((t, e) => t + e.amount, 0));
 
   const balances = await helperBalances(userId);
   const adjustments = round2(adjusted?.total);
@@ -116,9 +157,20 @@ export async function helperEarnings(userId) {
     netEarning: round2((jobs?.payout || 0) + adjustments),
     adjustments,
     paid: round2(paid?.total),
-    payable: round2(balances.payoutDue + adjustments),
+    // Admin credits and deductions are already inside these.
+    payable: balances.payoutDue,
     outstanding: balances.owedToPlatform,
-    balance: round2(balances.payoutDue + adjustments - balances.owedToPlatform),
+    balance: balances.balance,
+    withProHelper: {
+      /** Paid to Pro Helper by UPI (or collected by the team). */
+      paidToProHelper: add((e) => e.type === 'DUES_PAYMENT' && duesPaymentSource(e) === 'PAID'),
+      /** Sent to them by Pro Helper: payouts and withdrawals. */
+      receivedFromProHelper: add((e) => e.type === 'PAYOUT' && e.source === 'ADMIN'),
+      /** Dues paid from their referral balance. */
+      settledFromReferral: add((e) => e.type === 'DUES_PAYMENT' && duesPaymentSource(e) === 'REFERRAL'),
+      /** Dues cleared against money Pro Helper owed them. */
+      settledAgainstPayout: add((e) => e.type === 'DUES_PAYMENT' && duesPaymentSource(e) === 'PAYOUT'),
+    },
   };
 }
 
@@ -182,12 +234,21 @@ export async function walletStatement(userId, { limit = 100 } = {}) {
     .sort({ createdAt: -1 })
     .limit(50)
     .lean();
-  // Open dues, split into what the jobs added and what has been paid off.
+  // Open dues, split into what the jobs added, what an admin deducted, and what has been paid off.
   const open = await LedgerEntry.aggregate([
     { $match: { userId: helperId, ...DUES_MATCH } },
     { $group: { _id: '$type', total: { $sum: '$amount' } } },
   ]);
   const openOf = (type) => round2(open.find((r) => r._id === type)?.total);
+
+  // Everything that is not a booking: admin credits and deductions, payments
+  // to Pro Helper, payouts and withdrawals, and settlements between the two.
+  const activity = await LedgerEntry.find({
+    userId: helperId, type: { $in: ['ADJUSTMENT', 'DUES_PAYMENT', 'PAYOUT'] },
+  })
+    .sort({ createdAt: -1 })
+    .limit(50)
+    .lean();
 
   return {
     ...balances,
@@ -223,14 +284,45 @@ export async function walletStatement(userId, { limit = 100 } = {}) {
     /** How the dues were worked out: owed on all cash jobs, less what has been paid. */
     duesWorking: {
       owedOnJobs: openOf('PLATFORM_COMMISSION'),
+      /** Deductions an admin made, still unpaid. */
+      deducted: openOf('ADJUSTMENT'),
       paid: openOf('DUES_PAYMENT'),
     },
     payments: payments.map((e) => ({
       id: String(e._id),
       at: e.createdAt,
       amount: round2(e.amount),
-      source: e.source === 'REFERRAL' || /referral/i.test(e.note || '') ? 'REFERRAL' : 'OTHER',
+      // Older app builds know REFERRAL and OTHER only.
+      source: duesPaymentSource(e) === 'REFERRAL' ? 'REFERRAL' : 'OTHER',
+      from: duesPaymentSource(e),
       settled: !!e.settled,
     })),
+    /**
+     * Money that moved outside bookings, signed from the helper's side of
+     * where they stand: + Pro Helper owes them more (or they owe less),
+     * − the other way.
+     */
+    activity: activity.map((e) => {
+      let kind;
+      let amount;
+      if (e.type === 'ADJUSTMENT') {
+        kind = e.direction === 'CREDIT' ? 'ADMIN_CREDIT' : 'ADMIN_DEBIT';
+        amount = e.direction === 'CREDIT' ? e.amount : -e.amount;
+      } else if (e.type === 'DUES_PAYMENT') {
+        kind = { PAYOUT: 'SETTLED_FROM_PAYOUT', REFERRAL: 'SETTLED_FROM_REFERRAL', PAID: 'PAID_TO_PROHELPER' }[duesPaymentSource(e)];
+        amount = e.amount;
+      } else {
+        kind = String(e.ref || '').startsWith('net:') ? 'PAYOUT_USED_FOR_DUES' : e.source === 'ADMIN' ? 'PAID_TO_YOU' : 'WITHDRAWAL_PENDING';
+        amount = -e.amount;
+      }
+      return {
+        id: String(e._id),
+        at: e.createdAt,
+        kind,
+        amount: round2(amount),
+        note: e.note || '',
+        reversed: e.status === 'REVERSED',
+      };
+    }),
   };
 }

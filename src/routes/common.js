@@ -43,8 +43,11 @@ router.get(
       },
       // What joining with a referral code is worth — shown on the invite page and in the apps.
       referral: settings.referral_enabled ? { enabled: true, ...rewardRates(settings) } : { enabled: false },
-      // Where "Download the app" goes (empty: the Play Store listing).
+      // Where "Download the app" goes (empty: no link yet).
       appDownloadUrl: settings.app_download_url || '',
+      // The name and logo every screen shows — set in the admin panel.
+      appName: String(settings.app_name || '').trim() || 'Pro Helper',
+      appLogoUrl: settings.app_logo_url || '',
     });
   }),
 );
@@ -117,7 +120,7 @@ router.get(
   wrap(async (req, res) => {
     // Services in a category that is switched off or "coming soon" are not offered.
     const services = await bookableServices();
-    const { locality, services: priced } = await pricedForLocality(services, req.query.society);
+    const { locality, services: priced } = await pricedForLocality(services, req.query.society, req.query.group);
     res.json({
       locality: locality ? { code: locality.code, name: locality.name } : null,
       services: priced.map((s) => ({

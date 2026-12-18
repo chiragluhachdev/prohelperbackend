@@ -18,11 +18,16 @@ import { notify } from '../lib/notify.js';
 import { audit } from '../lib/audit.js';
 import { newTxnId, postEntry, publicEntry } from '../lib/ledger.js';
 import { normaliseOptions } from '../lib/serviceOptions.js';
-import { documentUrl } from '../lib/cloudinary.js';
-import { DUES_MATCH, PAYOUT_MATCH, PAYOUT_STAGES, SIGNED_DUES, helperEarnings, openPayoutEntries } from '../lib/wallet.js';
+import { documentUrl, upload, uploadBuffer } from '../lib/cloudinary.js';
+import { DUES_MATCH, PAYOUT_MATCH, PAYOUT_STAGES, SIGNED_DUES, SIGNED_PAYOUT, helperEarnings, openPayoutEntries } from '../lib/wallet.js';
+import { closeIfSquare, publicWithdrawal, resolveWithdrawal } from '../lib/money.js';
+import { adminSetStatus, assignHelper } from '../lib/adminBooking.js';
+import { announceServices } from '../lib/announce.js';
 import { publicPayment } from '../lib/payments.js';
 import { allLocalities, fallbackText, invalidateLocalities, localityPrice } from '../lib/localities.js';
-import { ensureReferralCode, personAccountIds, referralBalance } from '../lib/referral.js';
+import {
+  ensureReferralCode, personAccountIds, personAccounts, referralBalance, REFERRAL_EARNING_TYPES, rewardFor,
+} from '../lib/referral.js';
 // Sign-ups still being filled in are not accounts yet: lists and counts skip them.
 import { COMPLETE } from '../lib/signup.js';
 import { recordDuesPayment } from '../lib/dues.js';
@@ -406,6 +411,8 @@ router.post(
     profile.rejectionReason = '';
     profile.reviewedAt = new Date();
     profile.reviewedBy = req.user._id;
+    // Online straight away — one step fewer before the first job arrives.
+    profile.isOnline = true;
     await profile.save();
 
     await HelperDocument.updateMany(
@@ -414,7 +421,7 @@ router.post(
     );
 
     await notify(profile.userId, 'ACCOUNT_APPROVED', 'You are approved 🎉',
-      'Your profile has been verified. Go online to start receiving jobs.');
+      'Your profile has been verified and you are online — new jobs will start coming to you.');
     await audit(req, {
       action: 'HELPER_APPROVED', entity: 'HelperProfile', entityId: profile.userId,
       before, after: { approvalStatus: profile.approvalStatus }, reason: req.body.reason || '',
@@ -922,6 +929,51 @@ router.post(
   }),
 );
 
+/**
+ * POST /api/admin/bookings/:id/assign { helperId, reason? } — put a helper on
+ * a booking that has not started: one nobody took, one still searching, or
+ * one that already has a helper (who is taken off it and told).
+ */
+router.post(
+  '/bookings/:id/assign',
+  wrap(async (req, res) => {
+    const helperId = String(req.body.helperId || '');
+    if (!helperId) throw badRequest('Choose a helper.', 'HELPER_REQUIRED');
+    const reason = String(req.body.reason || '').trim().slice(0, 300);
+    const before = await Task.findById(req.params.id).select('status helperId').lean();
+    const updated = await assignHelper(req.params.id, helperId, { adminId: req.user._id, reason });
+    await audit(req, {
+      action: 'BOOKING_ASSIGNED', entity: 'Task', entityId: updated._id,
+      before: { status: before?.status, helperId: before?.helperId ? String(before.helperId) : null },
+      after: { status: updated.status, helperId }, reason,
+    });
+    res.json({ task: serializeTask(updated) });
+  }),
+);
+
+/**
+ * POST /api/admin/bookings/:id/status { status: IN_PROGRESS | COMPLETED | PAID,
+ * paymentMode?, reason? } — for when the app was not used: the helper forgot
+ * to start or close the job, or the payment was never confirmed.
+ */
+router.post(
+  '/bookings/:id/status',
+  wrap(async (req, res) => {
+    const target = String(req.body.status || '');
+    const reason = String(req.body.reason || '').trim().slice(0, 300);
+    if (!reason) throw badRequest('Say why you are changing it — it is kept on the booking.', 'REASON_REQUIRED');
+    const before = await Task.findById(req.params.id).select('status').lean();
+    const updated = await adminSetStatus(req.params.id, target, {
+      adminId: req.user._id, reason, paymentMode: req.body.paymentMode === 'ONLINE' ? 'ONLINE' : 'CASH',
+    });
+    await audit(req, {
+      action: 'BOOKING_STATUS_SET', entity: 'Task', entityId: updated._id,
+      before: { status: before?.status }, after: { status: updated.status, paymentMode: updated.paymentMode }, reason,
+    });
+    res.json({ task: serializeTask(updated) });
+  }),
+);
+
 /** POST /api/admin/bookings/:id/remind — nudge both sides of an open booking now. */
 router.post(
   '/bookings/:id/remind',
@@ -1009,7 +1061,9 @@ router.patch(
       throw badRequest('Add at least one question before switching them on.', 'NO_OPTIONS');
     }
 
+    const switchedOn = before.active === false && service.active === true;
     await service.save();
+    if (switchedOn) await announceServices([service.code]).catch((err) => console.error('[announce]', err.message));
 
     await audit(req, {
       action: 'SERVICE_UPDATED',
@@ -1095,6 +1149,8 @@ router.post(
     });
 
     await audit(req, { action: 'SERVICE_CREATED', entity: 'Service', entityId: code, after: service.toObject() });
+    // Helpers are told, and can add it to their services from the notification.
+    await announceServices([code]).catch((err) => console.error('[announce]', err.message));
     res.status(201).json({ service });
   }),
 );
@@ -1185,7 +1241,14 @@ router.get(
       LedgerEntry.aggregate([
         { $match: PAYOUT_MATCH },
         ...PAYOUT_STAGES,
-        { $group: { _id: '$userId', total: { $sum: '$amount' }, jobs: { $sum: 1 } } },
+        {
+          $group: {
+            _id: '$userId',
+            total: { $sum: SIGNED_PAYOUT },
+            jobs: { $sum: { $cond: [{ $eq: ['$type', 'JOB_EARNING'] }, 1, 0] } },
+          },
+        },
+        { $match: { total: { $gt: 0.004 } } },
         { $sort: { total: -1 } },
         { $limit: 50 },
       ]),
@@ -1199,12 +1262,19 @@ router.get(
     ]);
 
     const helperIds = [...new Set([...owedByHelper, ...owedToHelper].map((o) => String(o._id)))];
-    const [helperUsers, helperProfiles] = await Promise.all([
+    const [helperUsers, helperProfiles, waitingDues, waitingWithdrawals] = await Promise.all([
       User.find({ _id: { $in: helperIds } }).select('name phone').lean(),
       HelperProfile.find({ userId: { $in: helperIds } }).select('userId paymentDetails').lean(),
+      // Payments helpers say they made, not yet checked — each one is approved on its own.
+      DuesPaymentRequest.aggregate([
+        { $match: { status: 'PENDING' } },
+        { $group: { _id: '$helperId', total: { $sum: '$amount' }, count: { $sum: 1 } } },
+      ]),
+      RedemptionRequest.countDocuments({ status: 'PROCESSING' }),
     ]);
     const nameById = new Map(helperUsers.map((u) => [String(u._id), u]));
     const payById = new Map(helperProfiles.map((p) => [String(p.userId), p.paymentDetails]));
+    const waitingBy = new Map(waitingDues.map((w) => [String(w._id), w]));
     const toRow = (o) => ({
       helperId: String(o._id),
       name: nameById.get(String(o._id))?.name || 'Unknown',
@@ -1212,6 +1282,9 @@ router.get(
       jobs: o.jobs,
       amount: round(o.total),
       paymentDetails: payById.get(String(o._id)) || null,
+      /** Dues payments they reported that are waiting for an admin. */
+      pendingPayments: waitingBy.get(String(o._id))?.count || 0,
+      pendingAmount: round(waitingBy.get(String(o._id))?.total || 0),
     });
 
     const t = totals[0] || {};
@@ -1248,6 +1321,11 @@ router.get(
       ),
       commissionOwed: owedByHelper.map(toRow),
       payoutsOwed: owedToHelper.map(toRow),
+      waiting: {
+        duesPayments: waitingDues.reduce((t, w) => t + w.count, 0),
+        duesAmount: round(waitingDues.reduce((t, w) => t + w.total, 0)),
+        withdrawals: waitingWithdrawals,
+      },
       bookings: recent.map((task) => ({
         id: String(task._id),
         code: task.code,
@@ -1372,10 +1450,11 @@ router.post(
     const open = await LedgerEntry.find({ userId: helper._id, ...DUES_MATCH }).lean();
     const total = round(open.reduce((sum, e) => sum + (e.type === 'DUES_PAYMENT' ? -e.amount : e.amount), 0));
     if (!open.length || total <= 0) throw conflict('Nothing is outstanding for this helper.', 'NOTHING_OWED');
-    await LedgerEntry.updateMany(
-      { _id: { $in: open.map((e) => e._id) } },
-      { $set: { settled: true, status: 'SETTLED' } },
-    );
+    // Written as a payment, so the helper's app shows it was paid to Pro Helper.
+    await recordDuesPayment(helper._id, total, {
+      source: 'ADMIN', note: req.body.reason ? `Collected by Pro Helper — ${req.body.reason}` : 'Collected by Pro Helper',
+      ref: `admin-settle:${helper._id}:${Date.now()}`,
+    });
 
     await audit(req, {
       action: 'COMMISSION_SETTLED',
@@ -1403,14 +1482,21 @@ router.post(
     const helper = await User.findOne({ _id: req.params.helperId, role: ROLES.HELPER }).lean();
     if (!helper) throw notFound('Helper not found.');
 
+    // A withdrawal waiting for an answer is holding part of this; answer that first.
+    if (await RedemptionRequest.exists({ userId: helper._id, status: { $in: ['PROCESSING', 'PROCESSING_LOCK'] }, payoutAmount: { $gt: 0 } })) {
+      throw conflict('This helper has a withdrawal waiting. Pay or reject it on the Withdrawals page first.', 'WITHDRAWAL_PENDING');
+    }
     const open = await openPayoutEntries(helper._id);
-    if (!open.length) throw conflict('Nothing is due to this helper.', 'NOTHING_DUE');
+    const total = round(open.reduce((sum, e) => sum + e.signed, 0));
+    if (!open.length || total <= 0) throw conflict('Nothing is due to this helper.', 'NOTHING_DUE');
 
-    const total = round(open.reduce((sum, e) => sum + e.amount, 0));
-    await LedgerEntry.updateMany(
-      { _id: { $in: open.map((e) => e._id) } },
-      { $set: { settled: true, status: 'SETTLED' } },
-    );
+    // The money sent is a row of its own, so the helper sees it was paid.
+    await postEntry({
+      userId: helper._id, type: 'PAYOUT', direction: 'DEBIT', amount: total, source: 'ADMIN',
+      note: req.body.reason ? `Paid out by Pro Helper — ${req.body.reason}` : 'Paid out by Pro Helper',
+      ref: `admin-payout:${helper._id}:${Date.now()}`,
+    });
+    await closeIfSquare(helper._id);
 
     await audit(req, {
       action: 'PAYOUT_SETTLED',
@@ -1421,7 +1507,7 @@ router.post(
     });
 
     await notify(helper._id, 'PAYOUT_SETTLED', 'Payout sent',
-      `₹${total} for online-paid jobs has been sent to you.`, { amount: total });
+      `₹${total} has been sent to you by Pro Helper.`, { amount: total });
 
     res.json({ settled: open.length, amount: total });
   }),
@@ -1589,6 +1675,12 @@ router.put(
         if (key === 'app_download_url' && patch[key] && !/^https:\/\/\S+$/i.test(patch[key])) {
           throw badRequest('The download link must be a full https:// address.', 'INVALID_SETTING');
         }
+        if (key === 'app_logo_url' && patch[key] && !/^https:\/\/\S+$/i.test(patch[key])) {
+          throw badRequest('The logo must be a full https:// image address (or upload one).', 'INVALID_SETTING');
+        }
+        if (key === 'app_name' && (!patch[key] || patch[key].length > 40)) {
+          throw badRequest('The app name must be 1 to 40 characters.', 'INVALID_SETTING');
+        }
         if (SETTING_CHOICES[key] && !SETTING_CHOICES[key].includes(patch[key])) {
           throw badRequest(`"${key}" must be one of: ${SETTING_CHOICES[key].join(', ')}.`, 'INVALID_SETTING');
         }
@@ -1597,6 +1689,28 @@ router.put(
     const settings = await updateSettings(patch, req.user._id);
     await audit(req, { action: 'SETTINGS_UPDATED', entity: 'Setting', before, after: settings, reason: req.body.reason || '' });
     res.json({ settings });
+  }),
+);
+
+/**
+ * POST /api/admin/settings/logo (file) — upload the app logo. Saved to the
+ * image host, and the address put in Settings → app logo straight away.
+ */
+router.post(
+  '/settings/logo',
+  upload.single('file'),
+  wrap(async (req, res) => {
+    if (!req.file) throw badRequest('Choose an image to upload.', 'FILE_REQUIRED');
+    if (!/^image\/(png|jpe?g|webp|svg\+xml)$/.test(req.file.mimetype || '')) {
+      throw badRequest('Upload a PNG, JPG, WebP or SVG image.', 'INVALID_FILE');
+    }
+    const result = await uploadBuffer(req.file.buffer, {
+      folder: 'prohelper/brand', publicId: `app_logo_${Date.now()}`, resourceType: 'image',
+    });
+    const before = await getSettings();
+    const settings = await updateSettings({ app_logo_url: result.secure_url }, req.user._id);
+    await audit(req, { action: 'SETTINGS_UPDATED', entity: 'Setting', before: { app_logo_url: before.app_logo_url }, after: { app_logo_url: result.secure_url }, reason: 'App logo uploaded' });
+    res.json({ url: result.secure_url, settings });
   }),
 );
 
@@ -1675,6 +1789,7 @@ router.put(
       if (clash) throw conflict('Category with this name already exists.');
       category.name = name;
     }
+    const wasLive = category.active && !category.comingSoon;
     if (icon !== undefined) category.icon = icon;
     if (color !== undefined) category.color = color;
     if (active !== undefined) category.active = active;
@@ -1682,6 +1797,11 @@ router.put(
     if (comingSoon !== undefined) category.comingSoon = comingSoon;
 
     await category.save();
+    // Gone live: its services are new to helpers — tell them, with one-tap add.
+    if (!wasLive && category.active && !category.comingSoon) {
+      const codes = await Service.find({ category: category.name, active: true }).distinct('code');
+      await announceServices(codes, { category: category.name }).catch((err) => console.error('[announce]', err.message));
+    }
     // Services are filed by category name, so a rename takes them along.
     if (category.name !== oldName) {
       await Service.updateMany({ category: oldName }, { $set: { category: category.name } });
@@ -1800,6 +1920,16 @@ router.get(
         fixedCount: (l.pricing?.prices || []).length,
         addresses: addresses.get(l.code) || 0,
         prices: localityPriceRows(l, services),
+        // Each flat type's price for every service, resolved the way a booking would be.
+        groupPrices: (l.groups || []).map((g) => ({
+          code: g.code,
+          name: g.name,
+          prices: services.map((sv) => ({
+            code: sv.code,
+            price: localityPrice(l, sv, g.code).price,
+            fixed: (g.prices || []).some((p) => p.serviceCode === sv.code),
+          })),
+        })),
       })),
     });
   }),
@@ -1925,6 +2055,64 @@ router.put(
     if (!locality) throw notFound('Locality not found.');
     const result = await savePriceList(req, locality, req.body, String(req.body.reason || '').trim().slice(0, 300));
     res.json(result);
+  }),
+);
+
+/**
+ * PUT /api/admin/localities/:code/groups { groups: [{ code?, name, adjust, adjustValue, prices }] }
+ * — the flat types customers in this society choose from (2 BHK, 3 BHK…), and
+ * what each is charged. Replaces the whole list. A group still used by saved
+ * addresses cannot be removed.
+ */
+router.put(
+  '/localities/:code/groups',
+  wrap(async (req, res) => {
+    const locality = await Locality.findOne({ code: req.params.code });
+    if (!locality) throw notFound('Locality not found.');
+    const input = Array.isArray(req.body.groups) ? req.body.groups : [];
+    if (input.length > 12) throw badRequest('A society can have up to 12 flat types.', 'TOO_MANY_GROUPS');
+    const live = new Set((await Service.find().select('code').lean()).map((sv) => sv.code));
+
+    const seen = new Set();
+    const groups = input.map((g, i) => {
+      const name = String(g.name || '').trim().slice(0, 40);
+      if (!name) throw badRequest('Give every flat type a name, like 2 BHK.', 'GROUP_NAME_REQUIRED');
+      const code = String(g.code || name).trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 30) || `group_${i + 1}`;
+      if (seen.has(code)) throw badRequest(`"${name}" is listed twice.`, 'DUPLICATE_GROUP');
+      seen.add(code);
+      const adjust = ['percent', 'flat'].includes(g.adjust) ? g.adjust : 'none';
+      const adjustValue = adjust === 'none' ? 0 : Number(g.adjustValue) || 0;
+      if (adjust === 'percent' && adjustValue <= -100) throw badRequest('A percentage cut must be less than 100%.', 'INVALID_ADJUST');
+      const prices = (Array.isArray(g.prices) ? g.prices : [])
+        .filter((p) => p && live.has(String(p.serviceCode)) && p.price !== '' && p.price !== null && p.price !== undefined)
+        .map((p) => {
+          const price = Number(p.price);
+          if (!Number.isFinite(price) || price < 0) throw badRequest(`Enter a valid price for ${name}.`, 'INVALID_PRICE');
+          return { serviceCode: String(p.serviceCode), price: Math.round(price * 100) / 100 };
+        });
+      return { code, name, sortOrder: i, adjust, adjustValue, prices };
+    });
+
+    const removed = (locality.groups || []).filter((g) => !seen.has(g.code)).map((g) => g.code);
+    if (removed.length) {
+      const inUse = await Address.countDocuments({ society: locality.code, group: { $in: removed }, active: true });
+      if (inUse) {
+        throw conflict(`${inUse} saved address${inUse === 1 ? ' uses' : 'es use'} a flat type you removed. Keep it, or rename it instead.`, 'GROUP_IN_USE');
+      }
+    }
+
+    const before = (locality.groups || []).map((g) => (g.toObject ? g.toObject() : g));
+    locality.groups = groups;
+    locality.pricing.version = (locality.pricing.version || 0) + 1;
+    locality.pricing.updatedAt = new Date();
+    locality.pricing.updatedBy = req.user._id;
+    await locality.save();
+    invalidateLocalities();
+    await audit(req, {
+      action: 'LOCALITY_GROUPS_UPDATED', entity: 'Locality', entityId: locality.code,
+      before: { groups: before }, after: { groups }, reason: String(req.body.reason || '').trim().slice(0, 300),
+    });
+    res.json({ locality: locality.toObject() });
   }),
 );
 
@@ -2429,8 +2617,10 @@ router.get(
     ]);
     // Partners added before codes were handed out at creation get theirs now.
     for (const p of partners) if (!p.referralCode) p.referralCode = await ensureReferralCode(p);
+    const balances = await Promise.all(partners.map((p) => referralBalance(p._id)));
 
-    res.json({ partners, total, ...pg });
+    // `id` is what the dashboard links and deletes by; raw documents only have `_id`.
+    res.json({ partners: partners.map((p, i) => ({ ...p, id: String(p._id), balance: balances[i] })), total, ...paged(total, pg) });
   }),
 );
 
@@ -2470,6 +2660,59 @@ router.post(
   }),
 );
 
+/**
+ * GET /api/admin/partners/:id — one referral partner: their code and balance,
+ * everyone who joined with it, every referral transaction and withdrawal, and
+ * the other roles the same number holds.
+ */
+router.get(
+  '/partners/:id',
+  wrap(async (req, res) => {
+    const partner = await User.findOne({ _id: req.params.id, role: ROLES.PARTNER }).lean();
+    if (!partner) throw notFound('Partner not found.');
+    const settings = await getSettings();
+    const code = partner.referralCode || (await ensureReferralCode(partner));
+    const ids = await personAccountIds(partner);
+    const [accounts, referred, ledger, withdrawals, balance] = await Promise.all([
+      personAccounts(partner),
+      User.find({ referredBy: { $in: ids } }).select('name phone role status referralRewardEarned createdAt').sort({ createdAt: -1 }).lean(),
+      ReferralEntry.find({ userId: { $in: ids } }).populate('counterpartyId', 'name').sort({ createdAt: -1 }).limit(300).lean(),
+      RedemptionRequest.find({ userId: { $in: ids } }).sort({ createdAt: -1 }).limit(100).lean(),
+      referralBalance(partner._id),
+    ]);
+    const paidFor = new Map(
+      ledger.filter((r) => REFERRAL_POINT_TYPES.includes(r.type) && r.counterpartyId)
+        .map((r) => [String(r.counterpartyId._id || r.counterpartyId), round(r.amount)]),
+    );
+    const sum = (types) => round(ledger.filter((r) => types.includes(r.type)).reduce((t, r) => t + r.amount, 0));
+    res.json({
+      partner: {
+        id: String(partner._id), name: partner.name || '', phone: partner.phone, status: partner.status,
+        blockReason: partner.blockReason || '', photoUrl: partner.photoUrl || '', createdAt: partner.createdAt,
+        referralCode: code, balance,
+      },
+      accounts: accounts.map((a) => ({ id: String(a._id), role: a.role, name: a.name || '', createdAt: a.createdAt })),
+      totals: {
+        referrals: referred.length,
+        successful: referred.filter((u) => u.referralRewardEarned).length,
+        earned: sum(REFERRAL_EARNING_TYPES),
+        withdrawn: round(withdrawals.filter((w) => w.status === 'PAID').reduce((t, w) => t + w.amount, 0)),
+        pendingWithdrawals: round(withdrawals.filter((w) => w.status === 'PROCESSING').reduce((t, w) => t + w.amount, 0)),
+      },
+      referred: referred.map((u) => ({
+        id: String(u._id), name: u.name || '', phone: u.phone, role: u.role, status: u.status, joinedAt: u.createdAt,
+        qualified: Boolean(u.referralRewardEarned),
+        reward: u.referralRewardEarned ? paidFor.get(String(u._id)) ?? rewardFor(settings, u.role) : 0,
+      })),
+      ledger: ledger.map((r) => ({
+        id: String(r._id), txnId: r.txnId || '', type: r.type, amount: round(r.amount), note: r.note || '',
+        name: r.counterpartyId?.name || '', at: r.createdAt,
+      })),
+      withdrawals: withdrawals.map(publicWithdrawal),
+    });
+  }),
+);
+
 router.get(
   '/redemptions',
   wrap(async (req, res) => {
@@ -2479,7 +2722,7 @@ router.get(
     const pg = pageOf(req.query, 25);
     const [requests, total] = await Promise.all([
       RedemptionRequest.find(filter)
-        .populate('userId', 'name phone')
+        .populate('userId', 'name phone role')
         .populate('processedBy', 'name')
         .sort({ createdAt: -1 })
         .skip(pg.skip)
@@ -2491,9 +2734,16 @@ router.get(
     /* The dashboard reads `id` (and `userId.id`). Raw documents only carry
        `_id`, so Accept and Reject were sending "undefined" and failing with
        "That id is not valid". */
-    const ref = (u) => (u && typeof u === 'object' ? { id: String(u._id), name: u.name || '', phone: u.phone || '' } : u);
+    const ref = (u) => (u && typeof u === 'object' ? { id: String(u._id), name: u.name || '', phone: u.phone || '', role: u.role || '' } : u);
     res.json({
-      requests: requests.map((r) => ({ ...r, id: String(r._id), userId: ref(r.userId), processedBy: ref(r.processedBy) })),
+      requests: requests.map((r) => ({
+        ...r,
+        ...publicWithdrawal(r),
+        role: r.role || r.userId?.role || 'partner',
+        userId: ref(r.userId),
+        processedBy: ref(r.processedBy),
+      })),
+      pending: await RedemptionRequest.countDocuments({ status: 'PROCESSING' }),
       total,
       ...pg,
     });
@@ -2573,6 +2823,7 @@ router.put(
     try {
       const update = { status, processedBy: req.user._id, processedAt: new Date() };
       let paid = 0;
+      let extra = 0;
       let owedAfter = null;
       if (status === 'APPROVED') {
         const amount = req.body.amount != null && req.body.amount !== '' ? round(Number(req.body.amount)) : request.amount;
@@ -2582,10 +2833,12 @@ router.put(
           note: `Paid to Pro Helper${request.method === 'CASH' ? ' in cash' : ' by UPI'}${request.reference ? ` — ${request.reference}` : ''}`,
           ref: `dues-request:${request._id}`,
         });
-        if (!result.entry) throw conflict('This helper does not owe anything now.', 'NOTHING_OWED');
+        if (!result.entry) throw conflict('Enter the amount you received.', 'INVALID_AMOUNT');
         paid = result.paid;
+        extra = result.extra;
         owedAfter = result.owedAfter;
-        update.approvedAmount = paid;
+        // Everything that arrived counts — anything above the dues is owed back to them.
+        update.approvedAmount = round(paid + extra);
         update.ledgerEntryId = result.entry._id;
       } else {
         update.rejectionReason = reason;
@@ -2594,15 +2847,15 @@ router.put(
 
       if (status === 'APPROVED') {
         await notify(request.helperId, 'DUES_PAYMENT_APPROVED', 'Payment received',
-          `₹${paid} has been taken off what you owe Pro Helper.${owedAfter > 0 ? ` You still owe ₹${owedAfter}.` : ' You are all clear.'}`,
-          { amount: String(paid), owed: String(owedAfter ?? 0) });
+          `₹${round(paid + extra)} received.${paid > 0 ? ` ₹${paid} has been taken off what you owe Pro Helper.` : ''}${extra > 0 ? ` ₹${extra} was more than you owed — Pro Helper owes it back to you.` : ''}${owedAfter > 0 ? ` You still owe ₹${owedAfter}.` : ' You are all clear.'}`,
+          { amount: String(round(paid + extra)), owed: String(owedAfter ?? 0), extra: String(extra) });
       } else {
         await notify(request.helperId, 'DUES_PAYMENT_REJECTED', 'Payment not confirmed',
           `We could not confirm your payment of ₹${request.amount}.${reason ? ` ${reason}` : ''} Please contact support.`,
           { amount: String(request.amount), reason });
       }
       await audit(req, { action: `DUES_PAYMENT_${status}`, entity: 'DuesPaymentRequest', entityId: request._id, before, after: saved.toObject(), reason });
-      res.json({ ok: true, paid, owedAfter });
+      res.json({ ok: true, paid, extra, owedAfter });
     } catch (err) {
       // Put it back for review if anything went wrong.
       await DuesPaymentRequest.updateOne({ _id: request._id, status: 'PROCESSING_LOCK' }, { $set: { status: 'PENDING' } });
@@ -2614,34 +2867,44 @@ router.put(
 router.put(
   '/redemptions/:id',
   wrap(async (req, res) => {
-    const request = await RedemptionRequest.findById(req.params.id);
-    if (!request) throw notFound('Request not found');
-    if (request.status !== 'PROCESSING') throw badRequest(`Request is already ${request.status}`);
+    const { status } = req.body;
+    if (!['PAID', 'REJECTED'].includes(status)) throw badRequest('Choose paid or rejected.', 'INVALID_STATUS');
+    const reason = String(req.body.rejectionReason ?? req.body.reason ?? '').trim().slice(0, 300);
+    if (status === 'REJECTED' && !reason) throw badRequest('Tell them why it was rejected — they will see this.', 'REASON_REQUIRED');
 
-    const { status, rejectionReason } = req.body;
-    if (!['PAID', 'REJECTED'].includes(status)) throw badRequest('Invalid status');
-
-    const before = request.toObject();
-    request.status = status;
-    request.processedBy = req.user._id;
-    request.processedAt = new Date();
-    
-    if (status === 'REJECTED') {
-      request.rejectionReason = rejectionReason || '';
-      // Refund the partner's referral balance
-      await ReferralEntry.create({
-        userId: request.userId,
-        txnId: newTxnId(),
-        type: 'PARTNER_REDEMPTION', // Reuse type, but positive amount
-        amount: request.amount,
-        ref: `refund_req:${request._id}`,
-        note: `Redemption rejected: ${rejectionReason || 'No reason provided'}`,
-      });
+    // Claimed first, so a double click (or two admins) cannot answer it twice.
+    const request = await RedemptionRequest.findOneAndUpdate(
+      { _id: req.params.id, status: 'PROCESSING' },
+      { $set: { status: 'PROCESSING_LOCK' } },
+      { new: false },
+    );
+    if (!request) {
+      const exists = await RedemptionRequest.findById(req.params.id).select('status').lean();
+      throw exists ? badRequest(`Request is already ${exists.status}`, 'ALREADY_REVIEWED') : notFound('Request not found');
     }
-
-    await request.save();
-    await audit(req, { action: 'REDEMPTION_UPDATED', entity: 'RedemptionRequest', entityId: request._id, before, after: request.toObject() });
-    res.json(request);
+    const before = request.toObject();
+    try {
+      await resolveWithdrawal(request, { status, reason });
+      const saved = await RedemptionRequest.findByIdAndUpdate(
+        request._id,
+        { $set: { status, processedBy: req.user._id, processedAt: new Date(), rejectionReason: status === 'REJECTED' ? reason : '' } },
+        { new: true },
+      );
+      if (status === 'PAID') {
+        await notify(request.userId, 'WITHDRAWAL_PAID', 'Withdrawal sent',
+          `₹${round(request.amount)} has been sent to ${request.paymentDetails}.`,
+          { amount: String(round(request.amount)), to: request.paymentDetails });
+      } else {
+        await notify(request.userId, 'WITHDRAWAL_REJECTED', 'Withdrawal not sent',
+          `Your withdrawal of ₹${round(request.amount)} was not sent: ${reason}. The money is back in your balance.`,
+          { amount: String(round(request.amount)), reason });
+      }
+      await audit(req, { action: 'REDEMPTION_UPDATED', entity: 'RedemptionRequest', entityId: request._id, before, after: saved.toObject(), reason });
+      res.json({ ...saved.toObject(), ...publicWithdrawal(saved.toObject()) });
+    } catch (err) {
+      await RedemptionRequest.updateOne({ _id: request._id, status: 'PROCESSING_LOCK' }, { $set: { status: 'PROCESSING' } });
+      throw err;
+    }
   }),
 );
 

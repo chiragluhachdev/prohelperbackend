@@ -32,21 +32,36 @@ export async function overLimitHelperIds(settings) {
 }
 
 /**
- * Records money a helper paid toward their dues (confirmed by an admin).
- * Writes one DUES_PAYMENT row; when that brings the dues to zero, every open
- * dues row is closed together, as the referral settlement does.
+ * Records money a helper paid Pro Helper (confirmed by an admin). The part
+ * that covers their dues is one DUES_PAYMENT row; when that brings the dues to
+ * zero, every open dues row is closed together, as the referral settlement
+ * does. Anything paid beyond what they owe is not lost: it is written as an
+ * ADJUSTMENT credit, so Pro Helper owes it back (they can withdraw it).
  */
 export async function recordDuesPayment(helperId, amount, { source = 'ADMIN', note = 'Paid to Pro Helper', ref } = {}) {
   const owed = await helperDues(helperId);
-  const paid = round2(Math.min(amount, owed));
-  if (!(paid > 0)) return { entry: null, paid: 0, owedAfter: owed };
-  const entry = await LedgerEntry.create({
-    userId: asId(helperId), type: 'DUES_PAYMENT', direction: 'CREDIT', amount: paid,
-    ref: ref || `dues-payment:${crypto.randomUUID()}`, txnId: newTxnId(), source, note,
-  });
+  const total = round2(amount);
+  const paid = round2(Math.min(total, owed));
+  const extra = round2(total - paid);
+  const key = ref || `dues-payment:${crypto.randomUUID()}`;
+  let entry = null;
+  if (paid > 0) {
+    entry = await LedgerEntry.create({
+      userId: asId(helperId), type: 'DUES_PAYMENT', direction: 'CREDIT', amount: paid,
+      ref: key, txnId: newTxnId(), source, note,
+    });
+  }
+  let extraEntry = null;
+  if (extra > 0) {
+    extraEntry = await LedgerEntry.create({
+      userId: asId(helperId), type: 'ADJUSTMENT', direction: 'CREDIT', amount: extra,
+      ref: `${key}:extra`, txnId: newTxnId(), source,
+      note: 'Paid more than you owed — Pro Helper owes you this back',
+    });
+  }
   const owedAfter = await helperDues(helperId);
-  if (owedAfter <= 0) {
+  if (paid > 0 && owedAfter <= 0) {
     await LedgerEntry.updateMany({ userId: asId(helperId), ...DUES_MATCH }, { $set: { settled: true, status: 'SETTLED' } });
   }
-  return { entry, paid, owedAfter: Math.max(0, owedAfter) };
+  return { entry: entry || extraEntry, paid, extra, owedAfter: Math.max(0, owedAfter) };
 }

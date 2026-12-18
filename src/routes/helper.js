@@ -3,6 +3,8 @@ import { Router } from 'express';
 import { istDayStart } from '../lib/time.js';
 import { distanceKm as distanceKm_ } from '../lib/geo.js';
 import { duesStatus } from '../lib/dues.js';
+import { moneyPosition, settleUp } from '../lib/money.js';
+import { postCashPaymentLedger } from '../lib/adminBooking.js';
 import { DuesPaymentRequest } from '../models/index.js';
 import { markSignupComplete } from '../lib/signup.js';
 import {
@@ -287,6 +289,26 @@ router.put(
     req.profile.services = valid.map((s) => s.code);
     await req.profile.save();
     res.json({ profile: req.profile.toObject() });
+  }),
+);
+
+/**
+ * POST /api/helper/services/add { codes } — add services to what they already
+ * offer (the "Yes, add it" on a new-service notification). Nothing is removed.
+ */
+router.post(
+  '/services/add',
+  wrap(async (req, res) => {
+    const codes = (Array.isArray(req.body.codes) ? req.body.codes : String(req.body.codes || '').split(','))
+      .map((c) => String(c).trim())
+      .filter(Boolean);
+    if (!codes.length) throw badRequest('Choose a service to add.', 'NO_SERVICES');
+    const valid = await Service.find({ code: { $in: codes }, active: true }).select('code name').lean();
+    if (!valid.length) throw badRequest('That service is not available any more.', 'INVALID_SERVICE');
+    const before = new Set(req.profile.services || []);
+    req.profile.services = [...before, ...valid.map((s) => s.code).filter((c) => !before.has(c))];
+    await req.profile.save();
+    res.json({ added: valid.filter((s) => !before.has(s.code)).map((s) => s.name), profile: req.profile.toObject() });
   }),
 );
 
@@ -868,35 +890,9 @@ router.post(
       actorType: 'helper', actorId: req.user._id, reason: 'Cash/UPI payment confirmed by helper',
     });
 
-    const {
-      total = 0, helperPayout = 0, platformFee = 0, helperCommission = 0, referralCredit = 0, currency = 'INR',
-    } = settled.pricing || {};
-    // The helper already has this in hand — nothing further to settle on their earning.
-    await postEntry({
-      userId: req.user._id, taskId: settled._id, type: 'JOB_EARNING', direction: 'CREDIT',
-      amount: helperPayout, currency, note: `Earning for ${settled.code} (cash/UPI, paid direct)`,
-      ref: `earning:${settled._id}`,
-    });
-    // Everything they were handed beyond their own payout is the platform's:
-    // its fee, surcharge and commission, and the GST it has to pay on. A
-    // discount or referral balance means they were handed that much less, which
-    // comes off — and should that outweigh the platform's share, the platform
-    // owes the helper the difference instead. In one line: cash in hand − payout.
-    const net = round2((total || 0) - (referralCredit || 0) - (helperPayout || 0));
-    const owed = Math.max(0, net);
-    if (net > 0) {
-      await postEntry({
-        userId: req.user._id, taskId: settled._id, type: 'PLATFORM_COMMISSION', direction: 'DEBIT',
-        amount: net, currency, note: `Collected in cash for ${settled.code} — owed to the platform`,
-        ref: `commission:${settled._id}`,
-      });
-    } else if (net < 0) {
-      await postEntry({
-        userId: req.user._id, taskId: settled._id, type: 'REFERRAL_CREDIT', direction: 'CREDIT',
-        amount: -net, currency, note: `Customer's referral credit on ${settled.code} — paid to you by the platform`,
-        ref: `referral-credit:${settled._id}`,
-      });
-    }
+    const { total = 0, helperPayout = 0, referralCredit = 0 } = settled.pricing || {};
+    // The helper keeps their earning; everything else they were handed is owed to Pro Helper.
+    const { net, owed } = await postCashPaymentLedger(settled);
 
     await notify(settled.customerId, 'PAYMENT_CONFIRMED', 'Payment confirmed',
       `Your helper confirmed the payment for ${settled.code}.`, { taskId: String(settled._id), code: settled.code });
@@ -1045,7 +1041,19 @@ router.get(
 router.get(
   '/wallet',
   wrap(async (req, res) => {
-    res.json(await walletStatement(req.user._id));
+    const [statement, position] = await Promise.all([walletStatement(req.user._id), moneyPosition(req.user)]);
+    res.json({ ...statement, position });
+  }),
+);
+
+/**
+ * POST /api/helper/settle-up — net what Pro Helper owes them (and their
+ * referral balance) against what they owe, before paying or withdrawing.
+ */
+router.post(
+  '/settle-up',
+  wrap(async (req, res) => {
+    res.json(await settleUp(req.user));
   }),
 );
 
@@ -1071,9 +1079,10 @@ router.get(
   '/dues',
   wrap(async (req, res) => {
     const settings = await getSettings();
-    const [status, requests] = await Promise.all([
+    const [status, requests, position] = await Promise.all([
       duesStatus(req.user._id, settings),
       DuesPaymentRequest.find({ helperId: req.user._id }).sort({ createdAt: -1 }).limit(30).lean(),
+      moneyPosition(req.user),
     ]);
     const pending = round2(requests.filter((r) => r.status === 'PENDING').reduce((t, r) => t + r.amount, 0));
     res.json({
@@ -1081,6 +1090,9 @@ router.get(
       pending,
       // What they can still report as paid: owed, less what is already waiting.
       payable: Math.max(0, round2(status.owed - pending)),
+      // Money Pro Helper owes them, or referral balance, is used up before they pay.
+      mustSettle: Boolean(position.settle),
+      position,
       upiId: settings.dues_upi_id || '',
       upiName: settings.dues_upi_name || 'Pro Helper',
       requests: requests.map(publicDuesRequest),
@@ -1096,9 +1108,15 @@ router.post(
   '/dues/payments',
   wrap(async (req, res) => {
     const amount = round2(Number(req.body.amount));
-    const method = req.body.method === 'CASH' ? 'CASH' : 'UPI';
+    // Dues are paid to Pro Helper's UPI only — never handed over in cash.
+    if (req.body.method === 'CASH') throw badRequest('Please pay your dues by UPI.', 'UPI_ONLY');
+    const method = 'UPI';
     const reference = String(req.body.reference || '').trim().slice(0, 60);
     if (!(amount > 0)) throw badRequest('Enter the amount you paid.', 'INVALID_AMOUNT');
+    const position = await moneyPosition(req.user);
+    if (position.settle) {
+      throw conflict('Settle up first: what Pro Helper owes you and your referral balance come off your dues before you pay.', 'SETTLE_FIRST');
+    }
     if (method === 'UPI' && reference.length < 4) {
       throw badRequest('Enter the UPI transaction ID (UTR) from your payment app.', 'REFERENCE_REQUIRED');
     }
@@ -1128,7 +1146,7 @@ router.post(
 router.get(
   '/earnings',
   wrap(async (req, res) => {
-    const [summary, entries, balances, earnings] = await Promise.all([
+    const [summary, entries, balances, earnings, position] = await Promise.all([
       earningsSummary(req.user._id),
       LedgerEntry.find({ userId: req.user._id })
         .populate('taskId', 'code services scheduledAt')
@@ -1137,9 +1155,11 @@ router.get(
         .lean(),
       helperBalances(req.user._id),
       helperEarnings(req.user._id),
+      moneyPosition(req.user),
     ]);
 
     res.json({
+      position,
       summary: {
         ...summary,
         // Kept under its old name too, for app builds already installed.

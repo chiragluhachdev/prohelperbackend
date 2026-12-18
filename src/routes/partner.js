@@ -8,7 +8,7 @@ import { getSettings } from '../lib/settings.js';
 import {
   ensureReferralCode, personAccountIds, REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, referralBalance, rewardFor, rewardRates,
 } from '../lib/referral.js';
-import { newTxnId } from '../lib/ledger.js';
+import { publicWithdrawal, requestWithdrawal } from '../lib/money.js';
 import { upload, uploadBuffer } from '../lib/cloudinary.js';
 import { publicUser } from './auth.js';
 
@@ -138,11 +138,11 @@ router.get(
         name: firstName(r.counterpartyId?.name),
         note: r.note,
       })),
-      redemptions: redemptions.map(r => ({
-        id: String(r._id),
+      redemptions: redemptions.map((r) => ({
+        ...publicWithdrawal(r),
         date: r.createdAt,
-        amount: r.amount,
-        status: r.status,
+        // An admin's reason for turning it down, so the partner knows why.
+        rejectionReason: r.rejectionReason || '',
       }))
     });
   })
@@ -154,32 +154,9 @@ router.get(
 router.post(
   '/redeem',
   wrap(async (req, res) => {
-    const { amount, paymentDetails } = req.body;
-    if (!amount || amount <= 0) throw badRequest('Enter a valid amount.', 'INVALID_AMOUNT');
-    if (!paymentDetails || !paymentDetails.trim()) throw badRequest('Payment details are required.', 'INVALID_DETAILS');
-
-    const balance = await referralBalance(req.user._id);
-    if (amount > balance) {
-      throw conflict('You do not have enough balance.', 'INSUFFICIENT_BALANCE');
-    }
-
-    const row = await ReferralEntry.create({
-      userId: req.user._id,
-      txnId: newTxnId(),
-      type: 'PARTNER_REDEMPTION',
-      amount: -round2(amount),
-      ref: `redemption_req:${req.user._id}:${Date.now()}`,
-      note: 'Earnings redemption request',
-    });
-
-    await RedemptionRequest.create({
-      userId: req.user._id,
-      amount: round2(amount),
-      paymentDetails,
-      status: 'PROCESSING',
-      referralEntryId: row._id,
-    });
-
+    const { amount, paymentDetails, upiId } = req.body;
+    // The same withdrawal every role uses: held now, sent (or returned) by an admin.
+    await requestWithdrawal(req.user, upiId !== undefined ? { amount, upiId } : { amount, paymentDetails });
     res.json({ success: true, balance: await referralBalance(req.user._id) });
   })
 );

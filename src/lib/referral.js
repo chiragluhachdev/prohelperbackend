@@ -5,17 +5,18 @@ import { ROLES } from '../config.js';
 import { badRequest, conflict } from './http.js';
 import { getSettings } from './settings.js';
 import { notify } from './notify.js';
-import { asId, DUES_MATCH, helperDues } from './wallet.js';
+import { asId, DUES_MATCH, helperDues, rawDues } from './wallet.js';
 import { newTxnId } from './ledger.js';
 
 const round2 = (n) => Math.round((n || 0) * 100) / 100;
 
 /*
- * A code is the first three letters of the holder's first name and a running
- * number: HIM001, RAH002. Easy to read out at a society gate, and the number
- * is one shared sequence, so no two people can ever be handed the same code.
+ * A code is the first three letters of the holder's first name and a five
+ * digit number counted per prefix: HIM00001, HIM00002, JUN00001. Easy to read
+ * out at a society gate, and each name has 99,999 codes before running out.
  *
- * Codes handed out before this format (six random characters) keep working.
+ * Codes handed out before this format (HIM001 from the old shared counter, or
+ * six random characters) keep working.
  */
 export const CODE_RE = /^[A-Z]{3}\d{3,}$/;
 const LEGACY_CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
@@ -30,8 +31,9 @@ export function codePrefix(name) {
 }
 
 async function newCode(name) {
-  const n = await nextSequence('referral_code');
-  return `${codePrefix(name)}${String(n).padStart(3, '0')}`;
+  const prefix = codePrefix(name);
+  const n = await nextSequence(`referral_code:${prefix}`);
+  return `${prefix}${String(n).padStart(5, '0')}`;
 }
 
 /** Customer, helper and partner accounts on one number are one person. */
@@ -169,7 +171,7 @@ export async function checkReferralCode(user, rawCode) {
   if (!settings.referral_enabled) throw badRequest('Referral codes are not being accepted right now.', 'REFERRALS_DISABLED');
 
   const code = normaliseCode(rawCode);
-  if (!isReferralCode(code)) throw badRequest('Enter a valid referral code, like HIM001.', 'REFERRAL_CODE_INVALID');
+  if (!isReferralCode(code)) throw badRequest('Enter a valid referral code, like HIM00001.', 'REFERRAL_CODE_INVALID');
 
   const referrer = await User.findOne({ referralCode: code, status: 'active' }).select('name phone role').lean();
   if (!referrer) throw badRequest('That referral code does not exist.', 'REFERRAL_CODE_INVALID');
@@ -333,9 +335,9 @@ export async function refundBookingCredit(task) {
  * taps raced and overspent either one, the second is undone. Paying the dues
  * off completely closes the underlying rows, as an admin collection would.
  */
-export async function settleDuesFromReferral(helper) {
+export async function settleDuesFromReferral(helper, { max = Infinity } = {}) {
   const [balance, dues] = await Promise.all([referralBalance(helper._id), helperDues(helper._id)]);
-  const amount = round2(Math.min(balance, dues));
+  const amount = round2(Math.min(balance, dues, max));
   if (!(amount > 0)) {
     throw conflict(
       dues <= 0 ? 'You do not owe the platform anything right now.' : 'You have no referral balance to use.',
@@ -369,18 +371,7 @@ export async function settleDuesFromReferral(helper) {
     throw err;
   }
 
-  const [balanceAfter, duesAfter] = await Promise.all([
-    referralBalance(helper._id),
-    LedgerEntry.aggregate([
-      { $match: { userId: asId(helper._id), ...DUES_MATCH } },
-      {
-        $group: {
-          _id: null,
-          total: { $sum: { $cond: [{ $eq: ['$type', 'DUES_PAYMENT'] }, { $multiply: ['$amount', -1] }, '$amount'] } },
-        },
-      },
-    ]).then(([row]) => round2(row?.total)),
-  ]);
+  const [balanceAfter, duesAfter] = await Promise.all([referralBalance(helper._id), rawDues(helper._id)]);
   if (balanceAfter < 0 || duesAfter < 0) {
     await Promise.all([ReferralEntry.deleteOne({ _id: spent._id }), LedgerEntry.deleteOne({ _id: paid._id })]);
     throw conflict('Your balance changed — please try again.', 'REFERRAL_BALANCE_CHANGED');

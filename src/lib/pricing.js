@@ -79,7 +79,7 @@ export function chargeRules(settings) {
  * the platform is an admin setting (`locality_uplift_to`).
  *
  * @param {Array<{code: string, options?: object}>} selections
- * @param {{ bookingType?: 'instant' | 'scheduled', promo?: object, society?: string }} ctx
+ * @param {{ bookingType?: 'instant' | 'scheduled', promo?: object, society?: string, group?: string }} ctx
  */
 export async function quote(selections, ctx = {}) {
   if (!Array.isArray(selections) || selections.length === 0) {
@@ -107,7 +107,7 @@ export async function quote(selections, ctx = {}) {
 
     // Questions switched off are not asked, so they cannot be charged for either.
     const evaluated = evaluateAnswers(service, selection.options || selection.answers || {});
-    const { price, listPrice, source } = localityPrice(locality, service);
+    const { price, listPrice, source } = localityPrice(locality, service, ctx.group);
     return {
       code: service.code,
       name: service.name,

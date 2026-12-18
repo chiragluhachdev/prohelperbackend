@@ -17,6 +17,25 @@ const localityPriceSchema = new mongoose.Schema(
   { _id: false },
 );
 
+/**
+ * A kind of home within a locality — 2 BHK, 3 BHK, villa — priced on its own.
+ * The customer picks one with their address; each service then costs the
+ * group's fixed price if it has one, else the locality's price moved by the
+ * group's adjustment.
+ */
+const localityGroupSchema = new mongoose.Schema(
+  {
+    code: { type: String, required: true, lowercase: true, trim: true },
+    name: { type: String, required: true, trim: true },
+    sortOrder: { type: Number, default: 0 },
+    /** none — the locality's prices; percent / flat — those ± a percentage or an amount. */
+    adjust: { type: String, enum: ['none', 'percent', 'flat'], default: 'none' },
+    adjustValue: { type: Number, default: 0 },
+    prices: { type: [localityPriceSchema], default: [] },
+  },
+  { _id: false },
+);
+
 const localitySchema = new mongoose.Schema(
   {
     code: { type: String, required: true, unique: true, lowercase: true, trim: true },
@@ -31,6 +50,8 @@ const localitySchema = new mongoose.Schema(
     /** Off: no longer offered in the apps, and no new bookings. Existing ones carry on. */
     active: { type: Boolean, default: true, index: true },
     sortOrder: { type: Number, default: 0 },
+    /** Flat types customers choose from (2 BHK, 3 BHK…). Empty: one price list for everyone. */
+    groups: { type: [localityGroupSchema], default: [] },
 
     pricing: {
       /**

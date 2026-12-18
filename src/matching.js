@@ -849,12 +849,20 @@ export async function autoCancelStale(now = new Date(), settings) {
   }
 
   const noHelperHours = Math.max(0, Number(settings.auto_cancel_no_helper_hours) || 0);
+  // An instant booking is wanted now: one nobody took is closed within minutes,
+  // not left on the customer's home screen until tomorrow.
+  const instantMinutes = Math.max(0, Number(settings.auto_cancel_no_helper_instant_minutes) || 0);
+  const staleSince = (cutoff) => ({
+    $or: [{ searchExpiresAt: { $lte: cutoff } }, { searchExpiresAt: null, updatedAt: { $lte: cutoff } }],
+  });
+  const rules = [];
+  if (instantMinutes > 0) rules.push({ bookingType: 'instant', ...staleSince(new Date(now.getTime() - instantMinutes * 60_000)) });
   if (noHelperHours > 0) {
-    const cutoff = new Date(now.getTime() - noHelperHours * 3_600_000);
-    const stale = await Task.find({
-      status: TASK_STATUS.NO_HELPER_AVAILABLE,
-      $or: [{ searchExpiresAt: { $lte: cutoff } }, { searchExpiresAt: null, updatedAt: { $lte: cutoff } }],
-    }).select('_id').limit(20).lean();
+    const old = staleSince(new Date(now.getTime() - noHelperHours * 3_600_000));
+    rules.push(instantMinutes > 0 ? { bookingType: { $ne: 'instant' }, ...old } : old);
+  }
+  if (rules.length) {
+    const stale = await Task.find({ status: TASK_STATUS.NO_HELPER_AVAILABLE, $or: rules }).select('_id').limit(20).lean();
     for (const t of stale) {
       const reason = 'No helper was found and the search was not tried again';
       try {

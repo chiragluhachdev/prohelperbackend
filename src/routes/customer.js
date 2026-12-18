@@ -21,7 +21,7 @@ import { ensureStartCode, startCodeFields } from '../lib/startCode.js';
 import { getSettings } from '../lib/settings.js';
 import { upload, uploadBuffer } from '../lib/cloudinary.js';
 import { publicUser } from './auth.js';
-import { activeLocalities, localityByCode, publicLocality } from '../lib/localities.js';
+import { activeLocalities, groupOf, localityByCode, publicLocality } from '../lib/localities.js';
 
 const router = Router();
 router.use(authenticate, requireRole(ROLES.CUSTOMER));
@@ -128,6 +128,9 @@ router.post(
      */
     const society = await localityByCode(req.body.society);
     if (!society || !society.active) throw badRequest('Choose your society.', 'SOCIETY_REQUIRED');
+    // A society priced by flat type needs one chosen: it decides the price.
+    const group = groupOf(society, req.body.group);
+    if (society.groups?.length && !group) throw badRequest('Choose your flat type.', 'GROUP_REQUIRED');
     const city = society.city;
     const pincode = society.pincode;
     const { lat, lng, pinned, formatted } = addressPoint(req.body, society);
@@ -149,6 +152,7 @@ router.post(
       city,
       pincode,
       society: society.code,
+      group: group?.code || '',
       lat,
       lng,
       pinned,
@@ -175,9 +179,12 @@ router.patch(
      * exactly as creating one does — otherwise an edited address keeps the old
      * estate's location and matching sends the helper to the wrong gate.
      */
-    if (req.body.society !== undefined || req.body.lat !== undefined) {
+    if (req.body.society !== undefined || req.body.lat !== undefined || req.body.group !== undefined) {
       const society = await localityByCode(req.body.society ?? address.society);
       if (!society || !society.active) throw badRequest('Choose your society.', 'SOCIETY_REQUIRED');
+      const group = groupOf(society, req.body.group ?? (society.code === address.society ? address.group : ''));
+      if (society.groups?.length && !group) throw badRequest('Choose your flat type.', 'GROUP_REQUIRED');
+      address.group = group?.code || '';
       address.society = society.code;
       address.line2 = req.body.line2 || `${society.name}, ${society.area}`;
       address.city = society.city;
@@ -232,9 +239,10 @@ router.delete(
  */
 async function societyForQuote(userId, addressId) {
   const address = addressId
-    ? await Address.findOne({ _id: addressId, userId, active: true }).select('society').lean()
-    : await Address.findOne({ userId, active: true }).sort({ isDefault: -1, createdAt: -1 }).select('society').lean();
-  return address?.society || '';
+    ? await Address.findOne({ _id: addressId, userId, active: true }).select('society group').lean()
+    : await Address.findOne({ userId, active: true }).sort({ isDefault: -1, createdAt: -1 }).select('society group').lean();
+  // The flat type prices the booking too.
+  return { society: address?.society || '', group: address?.group || '' };
 }
 
 /* -------------------------------------------------------------------- quote */
@@ -252,12 +260,12 @@ router.post(
   wrap(async (req, res) => {
     // Prices can differ by locality, so the bill is worked out for the address
     // this booking is actually for (their default one, unless they chose another).
-    const society = await societyForQuote(req.user._id, req.body.addressId);
+    const { society, group } = await societyForQuote(req.user._id, req.body.addressId);
     let promo = null;
     let promoError = null;
     if (req.body.promoCode) {
       // Priced once to know the services amount, since a code's rules can depend on it.
-      const base = await quote(req.body.services, { bookingType: req.body.bookingType, society });
+      const base = await quote(req.body.services, { bookingType: req.body.bookingType, society, group });
       try {
         promo = (await checkPromo(req.user, req.body.promoCode, { servicesAmount: base.pricing.servicesAmount })).promo;
       } catch (err) {
@@ -266,7 +274,7 @@ router.post(
       }
     }
 
-    const { pricing, lines, durationMins } = await quote(req.body.services, { bookingType: req.body.bookingType, promo, society });
+    const { pricing, lines, durationMins } = await quote(req.body.services, { bookingType: req.body.bookingType, promo, society, group });
     // Referral balance is offered on every bill and only taken off when asked for.
     const { balance, usable, cap, percent } = await usableForBooking(req.user, pricing);
     if (req.body.useReferral && usable > 0) pricing.referralCredit = usable;
@@ -352,7 +360,7 @@ router.post(
     // A promo code is checked again here, against the booking that is actually being made (UC-C32).
     let promo = null;
     if (promoCode) {
-      const base = await quote(services, { bookingType: instant ? 'instant' : 'scheduled', society: address.society });
+      const base = await quote(services, { bookingType: instant ? 'instant' : 'scheduled', society: address.society, group: address.group });
       promo = (await checkPromo(req.user, promoCode, { servicesAmount: base.pricing.servicesAmount })).promo;
     }
     const { lines, pricing, durationMins: quotedMinutes } = await quote(services, {
@@ -360,6 +368,7 @@ router.post(
       promo,
       // The address decides the prices, and the booking keeps them (UC-C19).
       society: address.society,
+      group: address.group,
     });
     if (useReferral) {
       const { usable } = await usableForBooking(req.user, pricing);
@@ -378,6 +387,8 @@ router.post(
         address: {
           addressId: address._id,
           society: address.society,
+          group: address.group || '',
+          groupName: groupOf(await localityByCode(address.society), address.group)?.name || '',
           label: address.label, line1: address.line1, line2: address.line2,
           landmark: address.landmark, city: address.city, pincode: address.pincode,
           lat: address.lat, lng: address.lng,

@@ -57,6 +57,8 @@ const serviceSchema = new mongoose.Schema(
      */
     optionsEnabled: { type: Boolean, default: false },
     active: { type: Boolean, default: true, index: true },
+    /** When helpers were told about it (once) — see lib/announce.js. */
+    announcedAt: { type: Date, default: null },
     sortOrder: { type: Number, default: 0 },
   },
   { timestamps: true },

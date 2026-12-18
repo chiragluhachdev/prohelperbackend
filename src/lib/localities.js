@@ -41,7 +41,12 @@ export async function localityByCode(code) {
 export const publicLocality = (l) => ({
   code: l.code, name: l.name, area: l.area, city: l.city, pincode: l.pincode, lat: l.lat, lng: l.lng,
   radiusKm: l.radiusKm ?? 1.5,
+  // The flat types to choose from; empty when the society has one price list.
+  groups: [...(l.groups || [])].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)).map((g) => ({ code: g.code, name: g.name })),
 });
+
+/** A locality's flat type by code; null when it has none by that code. */
+export const groupOf = (locality, code) => (code ? (locality?.groups || []).find((g) => g.code === String(code)) || null : null);
 
 /**
  * Which served locality a map pin falls in: the nearest one whose centre is
@@ -91,9 +96,24 @@ export async function ensureLocalities() {
  *
  * @returns {{ price: number, listPrice: number, source: 'catalog'|'fallback'|'fixed' }}
  */
-export function localityPrice(locality, service) {
+export function localityPrice(locality, service, groupCode) {
   const listPrice = round2(service.basePrice);
   if (!locality) return { price: listPrice, listPrice, source: 'catalog' };
+
+  // A flat type (2 BHK…) prices on its own: its fixed price, or the locality's moved by its adjustment.
+  const group = groupOf(locality, groupCode);
+  if (group) {
+    const fixed = (group.prices || []).find((p) => p.serviceCode === service.code);
+    if (fixed) return { price: round2(Math.max(0, fixed.price)), listPrice, source: 'group' };
+    const base = localityPrice(locality, service);
+    if (group.adjust === 'percent' && group.adjustValue) {
+      return { price: round2(Math.max(0, base.price * (1 + group.adjustValue / 100))), listPrice, source: 'group' };
+    }
+    if (group.adjust === 'flat' && group.adjustValue) {
+      return { price: round2(Math.max(0, base.price + group.adjustValue)), listPrice, source: 'group' };
+    }
+    return base;
+  }
 
   const fixed = (locality.pricing?.prices || []).find((p) => p.serviceCode === service.code);
   if (fixed) return { price: round2(Math.max(0, fixed.price)), listPrice, source: 'fixed' };
@@ -117,12 +137,12 @@ export function fallbackText(locality) {
 }
 
 /** The catalog as a locality sees it: every price already resolved. */
-export async function pricedForLocality(services, code) {
+export async function pricedForLocality(services, code, group) {
   const locality = await localityByCode(code);
   return {
     locality,
     services: services.map((service) => {
-      const { price, listPrice, source } = localityPrice(locality, service);
+      const { price, listPrice, source } = localityPrice(locality, service, group);
       return { ...service, basePrice: price, listPrice, priceSource: source };
     }),
   };

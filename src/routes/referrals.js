@@ -1,13 +1,14 @@
 import { Router } from 'express';
-import { ReferralEntry } from '../models/index.js';
+import { RedemptionRequest, ReferralEntry } from '../models/index.js';
 import { ROLES } from '../config.js';
 import { authenticate, requireRole } from '../lib/auth.js';
 import { wrap, forbidden } from '../lib/http.js';
+import { moneyPosition, publicWithdrawal, requestWithdrawal, settleUp } from '../lib/money.js';
 import { getSettings } from '../lib/settings.js';
 import { helperDues } from '../lib/wallet.js';
 import {
   applyReferral, checkReferralCode, ensureReferralCode, maxBookingPercent, personAccountIds, personAccounts, referralBalance,
-  REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, rewardFor, rewardRates, settleDuesFromReferral, welcomeFor,
+  REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, rewardFor, rewardRates, welcomeFor,
 } from '../lib/referral.js';
 
 const router = Router();
@@ -34,7 +35,7 @@ router.get(
     // One person, one code and one balance, whichever role they opened this in.
     const ids = await personAccountIds(req.user);
     const accounts = await personAccounts(req.user);
-    const [code, rows, balance] = await Promise.all([
+    const [code, rows, balance, position, withdrawals] = await Promise.all([
       ensureReferralCode(req.user),
       ReferralEntry.find({ userId: { $in: ids } })
         .populate('counterpartyId', 'name')
@@ -43,6 +44,8 @@ router.get(
         .limit(200)
         .lean(),
       referralBalance(req.user._id),
+      moneyPosition(req.user),
+      RedemptionRequest.find({ userId: { $in: ids } }).sort({ createdAt: -1 }).limit(30).lean(),
     ]);
 
     const sum = (types) => round2(rows.filter((r) => types.includes(r.type)).reduce((t, r) => t + r.amount, 0));
@@ -85,7 +88,12 @@ router.get(
         amount: round2(r.amount),
         name: firstName(r.counterpartyId?.name),
         taskCode: r.taskId?.code || '',
+        // E.g. why a withdrawal was turned down.
+        note: r.note || '',
       })),
+      /** What they can do next — settle, pay, withdraw — and with how much. */
+      position,
+      withdrawals: withdrawals.map(publicWithdrawal),
       canApply: Boolean(settings.referral_enabled) && !accounts.some((a) => a.referredBy) && withinWindow,
       referred: accounts.some((a) => a.referredBy),
       owedToPlatform: req.user.role === ROLES.HELPER ? await helperDues(req.user._id) : undefined,
@@ -116,12 +124,37 @@ router.post(
   }),
 );
 
-/** POST /api/referrals/settle — helpers only: pay platform dues from referral balance. */
+/**
+ * POST /api/referrals/settle — helpers only: settle up. What Pro Helper owes
+ * them, then their referral balance, comes off what they owe.
+ */
 router.post(
   '/settle',
   wrap(async (req, res) => {
-    if (req.user.role !== ROLES.HELPER) throw forbidden('Only helpers can settle dues with referral balance.');
-    res.json(await settleDuesFromReferral(req.user));
+    if (req.user.role !== ROLES.HELPER) throw forbidden('Only helpers have dues to settle.');
+    res.json(await settleUp(req.user));
+  }),
+);
+
+/**
+ * POST /api/referrals/withdraw { amount, upiId } — anyone: take referral
+ * balance (and, for a helper, what Pro Helper owes them) out to UPI. An admin
+ * sends it; until then it is held.
+ */
+router.post(
+  '/withdraw',
+  wrap(async (req, res) => {
+    res.status(201).json(await requestWithdrawal(req.user, { amount: req.body.amount, upiId: req.body.upiId ?? '' }));
+  }),
+);
+
+/** GET /api/referrals/withdrawals — their withdrawals and what happened to each. */
+router.get(
+  '/withdrawals',
+  wrap(async (req, res) => {
+    const ids = await personAccountIds(req.user);
+    const rows = await RedemptionRequest.find({ userId: { $in: ids } }).sort({ createdAt: -1 }).limit(50).lean();
+    res.json({ withdrawals: rows.map(publicWithdrawal), position: await moneyPosition(req.user) });
   }),
 );
 

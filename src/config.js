@@ -180,6 +180,10 @@ export const DEFAULT_SETTINGS = {
    * hosted, or the button lands on Google's "not found" page.
    */
   app_download_url: '',
+  // Branding the apps and the website show. The phone's home-screen icon and
+  // name are part of the installed app and change only with a new build.
+  app_name: 'Pro Helper',
+  app_logo_url: '', // empty: the built-in PH logo
   referral_max_booking_percent: 50, // at most this share of a booking's total can be paid with referral balance
   /**
    * What earns the reward (UC-C33): the referred person's first COMPLETED job,
@@ -280,6 +284,7 @@ export const DEFAULT_SETTINGS = {
   helper_cancel_action: 'research', // research (find another helper) | cancel (end the booking)
   auto_cancel_unstarted_hours: 6,   // accepted but not started this long after the slot → cancelled by the system (0 = off)
   auto_cancel_no_helper_hours: 24,  // no helper found and not retried for this long → cancelled by the system (0 = off)
+  auto_cancel_no_helper_instant_minutes: 30, // the same for an instant booking — it is wanted now, not tomorrow (0 = use the hours above)
   // --- rejection and blocking (UC-C23) — 0 switches a rule off ---
   rejection_block_threshold: 5,     // helpers: declined requests + accepted jobs dropped
   customer_rejection_block_threshold: 5, // customers: bookings cancelled after a helper was assigned

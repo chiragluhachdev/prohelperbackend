@@ -7,6 +7,9 @@ const addressSnapshotSchema = new mongoose.Schema(
     addressId: { type: mongoose.Schema.Types.ObjectId, ref: 'Address' },
     label: String,
     society: String,
+    /** The flat type it was priced for, and its name then. */
+    group: String,
+    groupName: String,
     line1: String,
     line2: String,
     landmark: String,
