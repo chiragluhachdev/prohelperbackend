@@ -11,8 +11,8 @@ const round2 = (n) => Math.round((n || 0) * 100) / 100;
 /**
  * The ledger rows a cash (or UPI-to-helper) payment writes. The helper keeps
  * their earning; everything they were handed beyond it is owed to Pro Helper
- * — or, when a referral credit outweighs Pro Helper's share, Pro Helper owes
- * them the difference. Shared by the helper's "payment received" and an
+ * — or, when a discount or referral credit outweighs Pro Helper's share, Pro
+ * Helper owes them the difference. Shared by the helper's "payment received" and an
  * admin marking a booking paid.
  */
 export async function postCashPaymentLedger(settled) {
@@ -33,7 +33,7 @@ export async function postCashPaymentLedger(settled) {
   } else if (net < 0) {
     await postEntry({
       userId: helperId, taskId: settled._id, type: 'REFERRAL_CREDIT', direction: 'CREDIT',
-      amount: -net, currency, note: `Customer's referral credit on ${settled.code} — paid to you by the platform`,
+      amount: -net, currency, note: `${referralCredit > 0 ? "Customer's referral credit" : "Customer's discount"} on ${settled.code} — paid to you by the platform`,
       ref: `referral-credit:${settled._id}`,
     });
   }

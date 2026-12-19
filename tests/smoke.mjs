@@ -2134,6 +2134,23 @@ ok('and every use is recorded against the code',
   promoDetail.redemptions?.[0]?.amount === 50 && promoDetail.redemptions?.[0]?.task?.code === promoTask.task?.code,
   JSON.stringify(promoDetail.redemptions?.[0]));
 
+// The promo is the platform's money: finance counts it as a discount and takes it off what was earned.
+const promoPricing = promoTask.task.pricing;
+const promoFinance = (await api('/api/admin/finance', { token: adminToken })).totals;
+ok('finance counts promo codes in the discounts given',
+  promoFinance.promoDiscount >= 50 && promoFinance.discount >= promoFinance.promoDiscount,
+  JSON.stringify({ discount: promoFinance.discount, promo: promoFinance.promoDiscount }));
+ok('and takes them off what the platform earned',
+  promoFinance.platformEarned === money2(promoFinance.platformFee + promoFinance.commission + promoFinance.surcharge
+    - promoFinance.referralCredit - promoFinance.discount),
+  JSON.stringify(promoFinance));
+await api(`/api/helper/jobs/${promoJob.id}/confirm-payment`, { method: 'POST', token: helperA });
+const promoGroup = (await api('/api/helper/wallet', { token: helperA })).groups?.find((g) => g.code === promoTask.task.code);
+ok('the wallet lists the promo as a discount, and the lines add up to the payout',
+  promoGroup?.lines?.some((l) => l.kind === 'DISCOUNT' && l.amount === money2(50 + (promoPricing.discount || 0))) &&
+  money2(promoGroup.lines.reduce((sum, l) => sum + l.amount, 0)) === promoPricing.helperPayout,
+  JSON.stringify(promoGroup));
+
 const usedAgain = await api('/api/customer/quote', {
   method: 'POST', token: promoCustomer.token, body: { services: [{ code: 'full_home' }], promoCode: promoBody.code },
 });

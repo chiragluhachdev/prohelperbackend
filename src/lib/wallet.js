@@ -196,7 +196,9 @@ export function walletLines(task) {
   if (p.platformFee > 0) lines.push({ kind: 'PLATFORM_FEE', percent: p.platformFeePercent || 0, amount: -round2(p.platformFee) });
   if (p.surcharge > 0) lines.push({ kind: 'SURCHARGE', label: p.surchargeLabel || '', amount: -round2(p.surcharge) });
   if (p.gst > 0) lines.push({ kind: 'GST', percent: p.gstPercent || 0, amount: -round2(p.gst) });
-  if (p.discount > 0) lines.push({ kind: 'DISCOUNT', amount: round2(p.discount) });
+  // The automatic discount and a promo code are both the platform's gift to the customer.
+  const discount = round2((p.discount || 0) + (p.promoDiscount || 0));
+  if (discount > 0) lines.push({ kind: 'DISCOUNT', amount: discount });
   if (credit > 0) lines.push({ kind: 'REFERRAL_CREDIT', amount: credit });
   return lines;
 }

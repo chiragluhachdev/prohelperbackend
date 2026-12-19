@@ -1192,6 +1192,7 @@ router.get(
             payout: { $sum: '$pricing.helperPayout' },
             referralCredit: { $sum: { $ifNull: ['$pricing.referralCredit', 0] } },
             discount: { $sum: { $ifNull: ['$pricing.discount', 0] } },
+            promoDiscount: { $sum: { $ifNull: ['$pricing.promoDiscount', 0] } },
             surcharge: { $sum: { $ifNull: ['$pricing.surcharge', 0] } },
             gst: { $sum: { $ifNull: ['$pricing.gst', 0] } },
           },
@@ -1208,7 +1209,13 @@ router.get(
               $sum: {
                 $subtract: [
                   { $add: ['$pricing.platformFee', '$pricing.helperCommission', { $ifNull: ['$pricing.surcharge', 0] }] },
-                  { $add: [{ $ifNull: ['$pricing.referralCredit', 0] }, { $ifNull: ['$pricing.discount', 0] }] },
+                  {
+                    $add: [
+                      { $ifNull: ['$pricing.referralCredit', 0] },
+                      { $ifNull: ['$pricing.discount', 0] },
+                      { $ifNull: ['$pricing.promoDiscount', 0] },
+                    ],
+                  },
                 ],
               },
             },
@@ -1299,12 +1306,15 @@ router.get(
         helperPayout: round(t.payout),
         // Referral balance customers spent and discounts are paid for by the platform.
         referralCredit: round(t.referralCredit),
-        discount: round(t.discount),
+        // Every rupee off a bill: the automatic discount and promo codes together.
+        discount: round((t.discount || 0) + (t.promoDiscount || 0)),
+        promoDiscount: round(t.promoDiscount),
         surcharge: round(t.surcharge),
         // Tax collected on the platform's behalf — owed to the government, not revenue.
         gst: round(t.gst),
         platformEarned: round(
-          (t.platformFee || 0) + (t.commission || 0) + (t.surcharge || 0) - (t.referralCredit || 0) - (t.discount || 0),
+          (t.platformFee || 0) + (t.commission || 0) + (t.surcharge || 0)
+            - (t.referralCredit || 0) - (t.discount || 0) - (t.promoDiscount || 0),
         ),
         awaitingPayment: awaiting,
         online: methodTotals.ONLINE || { bookings: 0, gross: 0 },
