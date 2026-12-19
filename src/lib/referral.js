@@ -224,16 +224,17 @@ export async function applyReferral(user, rawCode) {
 /**
  * Triggered when a task is completed. If this is the user's first completed booking
  * and they joined with a referral code, post the rewards to both parties.
+ * @returns the ids of the people who were paid, if anyone was
  */
 export async function triggerFirstBookingRewards(userId, task) {
   const user = await User.findById(userId).populate('referredBy', 'name role status referralCode').lean();
-  if (!user || !user.referredBy || user.referralRewardEarned) return;
+  if (!user || !user.referredBy || user.referralRewardEarned) return [];
 
   const referrer = user.referredBy;
-  if (referrer.status !== 'active') return;
+  if (referrer.status !== 'active') return [];
 
   const settings = await getSettings();
-  if (!settings.referral_enabled) return;
+  if (!settings.referral_enabled) return [];
 
   // Both amounts follow the role of the person who joined.
   const isPartner = referrer.role === ROLES.PARTNER;
@@ -245,7 +246,7 @@ export async function triggerFirstBookingRewards(userId, task) {
     { _id: user._id, referralRewardEarned: false },
     { $set: { referralRewardEarned: true } },
   );
-  if (!marked) return; // Raced and lost, already paid
+  if (!marked) return []; // Raced and lost, already paid
 
   if (reward > 0) {
     await post({
@@ -265,6 +266,7 @@ export async function triggerFirstBookingRewards(userId, task) {
   await notify(referrer._id, 'REFERRAL_REWARD', 'Referral reward',
     `${joiner || 'Someone'} completed their first booking! ₹${reward} added to your referral balance.`,
     { name: joiner, amount: String(reward) });
+  return [referrer._id, user._id];
 }
 
 

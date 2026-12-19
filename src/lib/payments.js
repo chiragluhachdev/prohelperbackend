@@ -4,6 +4,7 @@ import { badRequest, conflict, notFound } from './http.js';
 import { getSettings } from './settings.js';
 import { mustTransition } from './taskflow.js';
 import { postEntry } from './ledger.js';
+import { netWallet } from './money.js';
 import { notify } from './notify.js';
 import { createOrder, newGatewayPaymentId, verifySignature } from './gateway.js';
 
@@ -156,6 +157,7 @@ export async function settlePaidBooking(payment) {
       ref: `earning:${settled._id}`,
       source: 'GATEWAY',
     });
+    await netWallet(settled.helperId);
     await notify(settled.helperId, 'PAYMENT_RECEIVED', 'Paid online',
       `The customer paid online for ${settled.code}.`,
       { taskId: String(settled._id), code: settled.code, amount: String(helperPayout) });

@@ -3,9 +3,8 @@ import { RedemptionRequest, ReferralEntry } from '../models/index.js';
 import { ROLES } from '../config.js';
 import { authenticate, requireRole } from '../lib/auth.js';
 import { wrap, forbidden } from '../lib/http.js';
-import { moneyPosition, publicWithdrawal, requestWithdrawal, settleUp } from '../lib/money.js';
+import { moneyPosition, netWallet, publicWithdrawal, requestWithdrawal, settleUp } from '../lib/money.js';
 import { getSettings } from '../lib/settings.js';
-import { helperDues } from '../lib/wallet.js';
 import {
   applyReferral, checkReferralCode, ensureReferralCode, maxBookingPercent, personAccountIds, personAccounts, referralBalance,
   REFERRAL_EARNING_TYPES, REFERRAL_POINT_TYPES, rewardFor, rewardRates, welcomeFor,
@@ -32,6 +31,7 @@ router.get(
   '/',
   wrap(async (req, res) => {
     const settings = await getSettings();
+    await netWallet(req.user);
     // One person, one code and one balance, whichever role they opened this in.
     const ids = await personAccountIds(req.user);
     const accounts = await personAccounts(req.user);
@@ -91,12 +91,12 @@ router.get(
         // E.g. why a withdrawal was turned down.
         note: r.note || '',
       })),
-      /** What they can do next — settle, pay, withdraw — and with how much. */
+      /** What they can do next — pay or withdraw — and with how much. */
       position,
       withdrawals: withdrawals.map(publicWithdrawal),
       canApply: Boolean(settings.referral_enabled) && !accounts.some((a) => a.referredBy) && withinWindow,
       referred: accounts.some((a) => a.referredBy),
-      owedToPlatform: req.user.role === ROLES.HELPER ? await helperDues(req.user._id) : undefined,
+      owedToPlatform: req.user.role === ROLES.HELPER ? position.owed : undefined,
     });
   }),
 );
@@ -154,6 +154,7 @@ router.get(
   wrap(async (req, res) => {
     const ids = await personAccountIds(req.user);
     const rows = await RedemptionRequest.find({ userId: { $in: ids } }).sort({ createdAt: -1 }).limit(50).lean();
+    await netWallet(req.user);
     res.json({ withdrawals: rows.map(publicWithdrawal), position: await moneyPosition(req.user) });
   }),
 );

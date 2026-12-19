@@ -79,6 +79,9 @@ const DEAD_TOKEN = new Set([
   'messaging/invalid-registration-token',
 ]);
 
+/** A job alert is worthless once the 60-second window has gone. */
+export const JOB_TTL = 60 * 1000;
+
 /**
  * High-priority data-only push to one or more devices.
  *
@@ -87,9 +90,12 @@ const DEAD_TOKEN = new Set([
  * device for it. Tokens that FCM reports as dead are cleared from their user,
  * so a reinstalled app does not leave a helper silently unreachable forever.
  *
+ * `ttl` is how long Google keeps trying a phone that is off or has no signal;
+ * after that the push is dropped and never arrives.
+ *
  * @returns number of devices the push was accepted for
  */
-export async function sendDataPush(tokens, data) {
+export async function sendDataPush(tokens, data, { ttl = JOB_TTL } = {}) {
   const list = [...new Set((Array.isArray(tokens) ? tokens : [tokens]).filter(Boolean))];
   if (!list.length) return 0;
   if (!fcmEnabled()) {
@@ -104,8 +110,7 @@ export async function sendDataPush(tokens, data) {
       data: payload,
       android: {
         priority: 'high',
-        // A job alert is worthless once the 60-second window has gone.
-        ttl: 60 * 1000,
+        ttl,
       },
     })),
   );

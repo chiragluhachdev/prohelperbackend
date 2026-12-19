@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { LedgerEntry, Task } from '../models/index.js';
+import { LedgerEntry, RedemptionRequest, Task } from '../models/index.js';
 import { TASK_STATUS } from '../config.js';
 
 const round2 = (n) => Math.round((n || 0) * 100) / 100;
@@ -42,6 +42,12 @@ export const DUES_MATCH = {
   ],
 };
 export const SIGNED_DUES = { $cond: [{ $eq: ['$type', 'DUES_PAYMENT'] }, { $multiply: ['$amount', -1] }, '$amount'] };
+
+/**
+ * Admin adjustments that are part of what a helper earned. Money handed back
+ * because they paid more than they owed (`…:extra`) was theirs all along.
+ */
+export const EARNED_ADJUSTMENT = { type: 'ADJUSTMENT', ref: { $not: /:extra$/ } };
 
 export const asId = (id) => (id instanceof mongoose.Types.ObjectId ? id : new mongoose.Types.ObjectId(String(id)));
 
@@ -87,7 +93,7 @@ export async function helperBalances(userId) {
   return { payoutDue, owedToPlatform, balance: round2(payoutDue - owedToPlatform) };
 }
 
-/** A DUES_PAYMENT row, sorted by where the money came from. */
+/** A DUES_PAYMENT row, sorted by where the money came from. Only PAID is new money; the others are netting. */
 export function duesPaymentSource(e) {
   if (String(e.ref || '').startsWith('net:')) return 'PAYOUT';
   if (e.source === 'REFERRAL' || /referral/i.test(e.note || '')) return 'REFERRAL';
@@ -101,7 +107,7 @@ export function duesPaymentSource(e) {
  *
  *  gross        what their jobs were worth (the services, before charges)
  *  commission   the platform's share of that
- *  adjustments  anything an admin added or took off, signed
+ *  adjustments  anything an admin added or took off, signed (not refunds of an overpayment)
  *  paid         money already in their hands: cash jobs, and payouts sent
  *  payable      what the platform still owes them (admin credits included)
  *  outstanding  what they owe the platform (admin deductions included)
@@ -124,7 +130,7 @@ export async function helperEarnings(userId) {
   ]);
 
   const [adjusted] = await LedgerEntry.aggregate([
-    { $match: { userId: uid, type: 'ADJUSTMENT' } },
+    { $match: { userId: uid, ...EARNED_ADJUSTMENT } },
     {
       $group: {
         _id: null,
@@ -144,8 +150,11 @@ export async function helperEarnings(userId) {
 
   // Money that has moved between the helper and Pro Helper, either way.
   const moved = await LedgerEntry.find({
-    userId: uid, type: { $in: ['DUES_PAYMENT', 'PAYOUT'] }, status: { $ne: 'REVERSED' },
+    userId: uid, type: { $in: ['DUES_PAYMENT', 'PAYOUT', 'ADJUSTMENT'] }, status: { $ne: 'REVERSED' },
   }).select('type source ref note amount').lean();
+  // A withdrawal can be part earnings, part bonus; the bonus part is not on this ledger.
+  const sent = await RedemptionRequest.find({ userId: uid, status: 'PAID' }).select('amount payoutAmount').lean();
+  const bonusSent = sent.reduce((t, r) => t + r.amount - (r.payoutAmount || 0), 0);
   const add = (pick) => round2(moved.filter(pick).reduce((t, e) => t + e.amount, 0));
 
   const balances = await helperBalances(userId);
@@ -162,10 +171,10 @@ export async function helperEarnings(userId) {
     outstanding: balances.owedToPlatform,
     balance: balances.balance,
     withProHelper: {
-      /** Paid to Pro Helper by UPI (or collected by the team). */
-      paidToProHelper: add((e) => e.type === 'DUES_PAYMENT' && duesPaymentSource(e) === 'PAID'),
+      /** Paid to Pro Helper by UPI (or collected by the team), including anything above what they owed. */
+      paidToProHelper: add((e) => (e.type === 'DUES_PAYMENT' && duesPaymentSource(e) === 'PAID') || (e.type === 'ADJUSTMENT' && /:extra$/.test(e.ref))),
       /** Sent to them by Pro Helper: payouts and withdrawals. */
-      receivedFromProHelper: add((e) => e.type === 'PAYOUT' && e.source === 'ADMIN'),
+      receivedFromProHelper: round2(add((e) => e.type === 'PAYOUT' && e.source === 'ADMIN') + bonusSent),
       /** Dues paid from their referral balance. */
       settledFromReferral: add((e) => e.type === 'DUES_PAYMENT' && duesPaymentSource(e) === 'REFERRAL'),
       /** Dues cleared against money Pro Helper owed them. */

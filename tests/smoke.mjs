@@ -323,10 +323,12 @@ ok('and the helper cannot also mark an already-paid job as cash',
 
 const financeAfterOnline = await api('/api/admin/finance', { token: adminToken });
 const owedAfterOnline = financeAfterOnline.commissionOwed?.find((h) => h.helperId === winnerId)?.amount || 0;
-ok('paid online, nothing new is added to what the helper owes',
-  owedAfterOnline === owedBeforeOnline, JSON.stringify({ owedBeforeOnline, owedAfterOnline }));
+const cents = (n) => Math.round(n * 100) / 100;
+const afterOnline = cents(onlineDone.earning - owedBeforeOnline);
+ok('paid online, the earning first pays off what the helper owed',
+  owedAfterOnline === Math.max(0, -afterOnline), JSON.stringify({ owedBeforeOnline, owedAfterOnline, earned: onlineDone.earning }));
 const payoutDue = financeAfterOnline.payoutsOwed?.find((h) => h.helperId === winnerId);
-ok('instead, the platform now owes them a payout', Boolean(payoutDue) && payoutDue.amount > 0, JSON.stringify(financeAfterOnline.payoutsOwed));
+ok('and the platform owes them only what is left', payoutDue?.amount === afterOnline, JSON.stringify(financeAfterOnline.payoutsOwed));
 
 // ------------------------------------------------------------ wallet history
 const wallet = await api('/api/helper/wallet', { token: winnerToken });
@@ -349,10 +351,24 @@ ok('each booking nets to exactly the helper payout',
 ok('the one net-earning figure is every line added up',
   wallet.netEarning === Math.round(wallet.groups.reduce((t, g) => t + sumLines(g), 0) * 100) / 100 && !wallet.truncated,
   JSON.stringify({ net: wallet.netEarning }));
-ok('the balance shows what they owe the platform against the payout due to them',
-  wallet.owedToPlatform === cashConfirm.owed && wallet.payoutDue === onlineDone.earning &&
-  wallet.balance === Math.round((wallet.payoutDue - wallet.owedToPlatform) * 100) / 100,
-  JSON.stringify({ owed: wallet.owedToPlatform, due: wallet.payoutDue, balance: wallet.balance }));
+ok('the wallet is one amount: what they earned online less what they owed from cash',
+  wallet.wallet?.balance === cents(onlineDone.earning - cashConfirm.owed) && wallet.owedToPlatform === 0 &&
+  wallet.position?.next === 'WITHDRAW' && wallet.position?.withdrawable === wallet.wallet.balance && wallet.position?.settle === null,
+  JSON.stringify({ wallet: wallet.wallet?.balance, position: wallet.position }));
+const cashRow = wallet.wallet?.entries?.find((e) => e.job?.taskId === taskId);
+const onlineRow = wallet.wallet?.entries?.find((e) => e.job?.taskId === onlineTaskId);
+ok('each booking is one row: a cash job takes off what they owe, an online one adds what they earned',
+  cashRow?.amount === -cashConfirm.owed && onlineRow?.amount === onlineDone.earning,
+  JSON.stringify({ cash: cashRow?.amount, online: onlineRow?.amount }));
+ok('and tapping it shows job value − commission = earned, and what the customer handed over',
+  cents(cashRow.job.jobValue - cashRow.job.commission) === cashRow.job.earned &&
+  cents(cashRow.job.collected - cashRow.job.earned) === cashRow.job.youPay && onlineRow.job.collected === 0,
+  JSON.stringify(cashRow?.job));
+/** Every row's balance is the one below it plus its own amount, and the top row is the current amount. */
+const tiesUp = (w) => w.entries.every((e, i) => cents((w.entries[i + 1]?.balance ?? 0) + e.amount) === e.balance) &&
+  (w.entries[0]?.balance ?? 0) === w.balance;
+ok('the running balance ties up from the first row to the current amount', tiesUp(wallet.wallet),
+  JSON.stringify(wallet.wallet.entries.map((e) => [e.kind, e.amount, e.balance])));
 const earningsNow = await api('/api/helper/earnings', { token: winnerToken });
 ok('and the earnings screen shows the same amount owed',
   earningsNow.summary?.owedToPlatform === wallet.owedToPlatform && earningsNow.summary?.payoutDue === wallet.payoutDue,
@@ -368,9 +384,10 @@ const payoutTwice = await api(`/api/admin/finance/settle-payout/${winnerId}`, {
 });
 ok('and a payout cannot be settled twice', payoutTwice.status === 409, JSON.stringify(payoutTwice.error));
 const walletAfterPayout = await api('/api/helper/wallet', { token: winnerToken });
-ok('once paid out, nothing is due — but what they owe from cash still stands',
-  walletAfterPayout.payoutDue === 0 && walletAfterPayout.owedToPlatform === cashConfirm.owed,
-  JSON.stringify({ due: walletAfterPayout.payoutDue, owed: walletAfterPayout.owedToPlatform }));
+ok('once paid out, the wallet is at zero with nothing to pay or withdraw',
+  walletAfterPayout.wallet?.balance === 0 && walletAfterPayout.position?.next === 'NONE' &&
+  walletAfterPayout.wallet.entries[0]?.kind === 'PAID_TO_YOU' && tiesUp(walletAfterPayout.wallet),
+  JSON.stringify({ position: walletAfterPayout.position, top: walletAfterPayout.wallet?.entries?.[0] }));
 
 // ---------------------------------------------------------------- referrals
 console.log('\n8b. Referrals');
@@ -382,8 +399,7 @@ ok('and it never changes', (await api('/api/referrals', { token: customerToken }
 
 const helperRef = await api('/api/referrals', { token: winnerToken });
 const duesBefore = helperRef.owedToPlatform;
-ok('a helper sees the dues their referral balance could pay off', duesBefore === cashConfirm.owed,
-  JSON.stringify({ dues: duesBefore, owed: cashConfirm.owed }));
+ok('a helper whose wallet is at zero owes nothing', duesBefore === 0, JSON.stringify({ dues: duesBefore }));
 
 // A small reward for this run, so it pays off only part of the helper's dues.
 await api('/api/admin/settings', { method: 'PUT', token: adminToken, body: { referral_reward_amount: 20 } });
@@ -473,28 +489,29 @@ await api(`/api/helper/jobs/${qualifier.id}/confirm-payment`, { method: 'POST', 
 const secondJob = await runFullJob(friendToken, friendAddressId, winnerToken, { key: `smoke-ref-second-${Date.now()}` });
 await api(`/api/helper/jobs/${secondJob.id}/confirm-payment`, { method: 'POST', token: winnerToken });
 ok('a second booking does not pay the reward again',
-  (await api('/api/referrals', { token: winnerToken })).balance === helperRewarded.balance,
-  String((await api('/api/referrals', { token: winnerToken })).balance));
+  (await api('/api/referrals', { token: winnerToken })).totals.earned === helperRewarded.totals.earned,
+  String((await api('/api/referrals', { token: winnerToken })).totals?.earned));
 
-// Helper: pay dues from the referral balance — here only part of them.
-const duesNow = (await api('/api/helper/wallet', { token: winnerToken })).owedToPlatform;
-const settledRef = await api('/api/referrals/settle', { method: 'POST', token: winnerToken });
-// Settling takes what the referral balance can cover — all of it, or all that is owed.
-const canSettle = r2(Math.min(helperRewarded.balance, duesNow));
-ok('a helper pays what they can of their dues from referral balance',
-  settledRef.settled === canSettle && settledRef.fromReferral === canSettle &&
-  settledRef.referralBalance === r2(helperRewarded.balance - canSettle) &&
-  settledRef.owedToPlatform === r2(duesNow - canSettle),
-  JSON.stringify(settledRef));
-ok('with nothing left to spend, settling again is refused',
-  (await api('/api/referrals/settle', { method: 'POST', token: winnerToken })).error?.code === 'NOTHING_TO_SETTLE');
+// A helper's bonus is part of the same wallet: it comes off what they owe without them doing anything.
+const bonusWallet = await api('/api/helper/wallet', { token: winnerToken });
+const bonusRow = bonusWallet.wallet?.entries?.find((e) => e.kind === 'REFERRAL_BONUS');
+ok('a referral bonus is a row in the wallet, and counted on its own',
+  bonusRow?.amount > 0 && bonusWallet.wallet.bonus === bonusRow.amount, JSON.stringify({ bonusRow, bonus: bonusWallet.wallet?.bonus }));
+ok('and it has already come off what they owe',
+  (bonusWallet.position.owed === 0 || bonusWallet.position.referralBalance === 0) &&
+  bonusWallet.position.balance === cents(bonusWallet.position.payoutDue + bonusWallet.position.referralBalance - bonusWallet.position.owed) &&
+  bonusWallet.owedToPlatform === bonusWallet.position.owed && tiesUp(bonusWallet.wallet),
+  JSON.stringify(bonusWallet.position));
+ok('so there is nothing left to settle by hand',
+  ['NOTHING_TO_SETTLE', 'NOTHING_OWED'].includes((await api('/api/referrals/settle', { method: 'POST', token: winnerToken })).error?.code));
+const duesNow = bonusWallet.position.owed;
 ok('customers cannot settle dues', (await api('/api/referrals/settle', { method: 'POST', token: friendToken })).status === 403);
 const walletAfterSettle = await api('/api/helper/wallet', { token: winnerToken });
-ok('the wallet shows the smaller amount still owed', walletAfterSettle.owedToPlatform === r2(duesNow - canSettle),
+ok('the wallet shows only what is still owed', walletAfterSettle.owedToPlatform === duesNow,
   JSON.stringify({ owed: walletAfterSettle.owedToPlatform }));
 const financeAfterSettle = await api('/api/admin/finance', { token: adminToken });
 ok('and so does admin finance',
-  financeAfterSettle.commissionOwed?.find((h) => h.helperId === winnerId)?.amount === r2(duesNow - canSettle),
+  (financeAfterSettle.commissionOwed?.find((h) => h.helperId === winnerId)?.amount || 0) === duesNow,
   JSON.stringify(financeAfterSettle.commissionOwed?.find((h) => h.helperId === winnerId)));
 
 // Customer: spend referral balance on a booking.
@@ -564,8 +581,7 @@ const helperJob = await api(`/api/helper/jobs/${booked2.task?.id}`, { token: win
 ok('the helper is told to collect the bill less the credit',
   helperJob.task?.amountDue === r2(booked2.task.total - 100), JSON.stringify({ due: helperJob.task?.amountDue }));
 
-const payoutBefore = (await api('/api/helper/wallet', { token: winnerToken })).payoutDue;
-const duesBeforeCash = (await api('/api/helper/wallet', { token: winnerToken })).owedToPlatform;
+const balanceBeforeCash = (await api('/api/helper/wallet', { token: winnerToken })).wallet.balance;
 const refCash = await api(`/api/helper/jobs/${booked2.task?.id}/confirm-payment`, { method: 'POST', token: winnerToken });
 const platformShare = r2(booked2.task.pricing.platformFee + booked2.task.pricing.helperCommission);
 ok('with the credit bigger than the platform share, the helper owes nothing for it',
@@ -579,9 +595,9 @@ ok('the wallet shows the credit as money in, and the job still nets to the payou
   refGroup?.lines.map((l) => l.kind).join() === 'PAID_CASH,COMMISSION,PLATFORM_FEE,REFERRAL_CREDIT' &&
   r2(refGroup.lines.reduce((t, l) => t + l.amount, 0)) === refCash.earning,
   JSON.stringify(refGroup?.lines));
-ok('as a payout due, with the dues left as they were',
-  refWallet.payoutDue === r2(payoutBefore + refCash.referralCovered) && refWallet.owedToPlatform === duesBeforeCash,
-  JSON.stringify({ due: refWallet.payoutDue, owed: refWallet.owedToPlatform }));
+ok('and the wallet goes up by exactly that',
+  refWallet.wallet.balance === r2(balanceBeforeCash + refCash.referralCovered) && tiesUp(refWallet.wallet),
+  JSON.stringify({ before: balanceBeforeCash, after: refWallet.wallet.balance, covered: refCash.referralCovered }));
 
 const friendAdmin = await api(`/api/admin/customers/${(await api('/api/auth/me', { token: friendToken })).user.id}`, { token: adminToken });
 ok('admin sees who referred a customer, and their balance (spent on the second booking)',
@@ -1950,15 +1966,71 @@ const strangerDoc = kycDocs[0]
   : { status: 403 };
 ok('a helper cannot read another helper\'s KYC through the admin API', strangerDoc.status === 403, String(strangerDoc.status));
 
-const correction = await api(`/api/admin/helpers/${hD.id}/request-correction`, {
+// Someone still applying: an approved helper cannot be asked for a correction.
+const applicantPhone = `6${RUN}0061`.slice(0, 10);
+const applicant = { token: await login(applicantPhone, 'helper') };
+applicant.id = (await api('/api/auth/me', { token: applicant.token })).user.id;
+await api('/api/helper/profile', { method: 'PATCH', token: applicant.token, body: { name: 'Sunita Devi', gender: 'female' } });
+await api('/api/helper/kyc/aadhaar/request', { method: 'POST', token: applicant.token, body: { aadhaar: '234567890123', phone: applicantPhone } });
+await api('/api/helper/kyc/aadhaar/verify', { method: 'POST', token: applicant.token, body: { phone: applicantPhone, code: '123456' } });
+await api('/api/helper/services', { method: 'PUT', token: applicant.token, body: { codes: ['kitchen'] } });
+await api('/api/helper/service-area', { method: 'PUT', token: applicant.token, body: { societies: ['rps_savana'] } });
+const firstSubmit = await api('/api/helper/submit', { method: 'POST', token: applicant.token });
+ok('an applicant can submit', firstSubmit.profile?.approvalStatus === 'PENDING_VERIFICATION', JSON.stringify(firstSubmit.error));
+
+const correction = await api(`/api/admin/helpers/${applicant.id}/request-correction`, {
   method: 'POST', token: adminToken, body: { reason: 'The Aadhaar photo is blurred — please upload a clearer one.' },
 });
 ok('an admin can send an application back for correction', correction.profile?.approvalStatus === 'DRAFT', JSON.stringify(correction.error));
-const correctionNote = (await api('/api/notifications', { token: hD.token })).notifications?.find((n) => n.type === 'CORRECTION_REQUESTED');
+const correctionNote = (await api('/api/notifications', { token: applicant.token })).notifications?.find((n) => n.type === 'CORRECTION_REQUESTED');
 ok('the helper is told exactly what to fix', correctionNote?.body?.includes('blurred'), JSON.stringify(correctionNote?.body));
-const noReasonCorrection = await api(`/api/admin/helpers/${hD.id}/request-correction`, { method: 'POST', token: adminToken, body: {} });
+const noReasonCorrection = await api(`/api/admin/helpers/${applicant.id}/request-correction`, { method: 'POST', token: adminToken, body: {} });
 ok('a correction needs a reason', noReasonCorrection.error?.code === 'REASON_REQUIRED', JSON.stringify(noReasonCorrection.error));
-await api(`/api/admin/helpers/${hD.id}/approve`, { method: 'POST', token: adminToken });
+
+const adminView = async () => api(`/api/admin/helpers/${applicant.id}`, { token: adminToken });
+const asked = (await adminView()).corrections;
+ok('the admin page shows what was asked, and that it is still with the helper',
+  asked?.length === 1 && asked[0].state === 'WAITING' && asked[0].reason.includes('blurred') && asked[0].changes.length === 0 && Boolean(asked[0].askedAt),
+  JSON.stringify(asked));
+const withHelpers = await api('/api/admin/helpers?status=CORRECTION&limit=100', { token: adminToken });
+ok('the helpers list has them under "Correction asked"',
+  withHelpers.counts?.CORRECTION >= 1 && withHelpers.helpers?.some((h) => h.id === applicant.id && h.correction === 'WAITING'),
+  JSON.stringify(withHelpers.counts));
+await api('/api/helper/profile', { method: 'PATCH', token: applicant.token, body: { name: 'Sunita Sharma' } });
+const soFar = (await adminView()).corrections?.[0];
+ok('what they have changed so far shows before they send it back',
+  soFar?.state === 'WAITING' && soFar.changes.length === 1 && soFar.changes[0].label === 'Name' && soFar.changes[0].from === 'Sunita Devi' && soFar.changes[0].to === 'Sunita Sharma',
+  JSON.stringify(soFar));
+const selfView = await api('/api/helper/status', { token: applicant.token });
+ok('the helper\'s own app is sent the reason, not the admin\'s history',
+  selfView.profile?.rejectionReason?.includes('blurred') && !('corrections' in (selfView.profile ?? {})), JSON.stringify(Object.keys(selfView.profile ?? {})));
+await api('/api/helper/submit', { method: 'POST', token: applicant.token });
+const sentBack = (await adminView()).corrections?.[0];
+ok('once they submit again it says corrected, with what changed and when',
+  sentBack?.state === 'RESUBMITTED' && Boolean(sentBack.resubmittedAt) && sentBack.reason.includes('blurred') && sentBack.changes[0]?.to === 'Sunita Sharma',
+  JSON.stringify(sentBack));
+ok('and admins are notified',
+  (await api('/api/notifications', { token: adminToken })).notifications?.some((n) => n.type === 'APPLICATION_RESUBMITTED' && n.data?.userId === applicant.id));
+await api(`/api/admin/helpers/${applicant.id}/approve`, { method: 'POST', token: adminToken });
+await api('/api/helper/profile', { method: 'PATCH', token: applicant.token, body: { name: 'Sunita S' } });
+const approvedView = (await adminView()).corrections?.[0];
+ok('after approval the record stays as it was', approvedView?.state === 'RESUBMITTED' && approvedView.changes.length === 1 && approvedView.changes[0].to === 'Sunita Sharma',
+  JSON.stringify(approvedView));
+
+// ---- a new service: adding it once is enough, wherever they tap
+const newSvcCode = `smoke_window_${RUN}`;
+const liveCategory = Object.values(await api('/api/admin/categories', { token: adminToken })).find((c) => c?.active && !c.comingSoon)?.name;
+const newSvc = await api('/api/admin/services', {
+  method: 'POST', token: adminToken, body: { code: newSvcCode, name: 'Smoke Window Cleaning', category: liveCategory, basePrice: 90 },
+});
+const serviceNote = async () => (await api('/api/notifications', { token: applicant.token })).notifications?.find((n) => n.type === 'NEW_SERVICE');
+const serviceOffer = await serviceNote();
+ok('a new service is serviceOffer to approved helpers', Boolean(serviceOffer?.data?.codes) && serviceOffer.data.added === false, JSON.stringify({ svc: newSvc.error, serviceOffer }));
+await api('/api/helper/services/add', { method: 'POST', token: applicant.token, body: { codes: String(serviceOffer?.data?.codes).split(',') } });
+const serviceAdded = await serviceNote();
+ok('once added, the notification says so and no longer offers it',
+  serviceAdded?.data?.added === true && serviceAdded.data.codes === '' && Boolean(serviceAdded.readAt), JSON.stringify(serviceAdded));
+await api(`/api/admin/services/${newSvcCode}`, { method: 'PATCH', token: adminToken, body: { active: false } });
 
 const kycAudit = await api('/api/admin/audit?limit=50', { token: adminToken });
 ok('every KYC decision is in the audit log',

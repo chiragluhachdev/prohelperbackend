@@ -3,6 +3,7 @@ import { HELPER_APPROVAL, ROLES, TASK_STATUS } from '../config.js';
 import { badRequest, conflict, notFound } from './http.js';
 import { mustTransition } from './taskflow.js';
 import { postEntry } from './ledger.js';
+import { netWallet } from './money.js';
 import { notify } from './notify.js';
 import { startCodeFields } from './startCode.js';
 
@@ -37,6 +38,7 @@ export async function postCashPaymentLedger(settled) {
       ref: `referral-credit:${settled._id}`,
     });
   }
+  await netWallet(helperId);
   return { net, owed: Math.max(0, net), helperPayout, total };
 }
 
@@ -167,6 +169,7 @@ export async function adminSetStatus(taskId, target, { adminId, reason = '', pay
         amount: helperPayout, currency, note: `Earning for ${settled.code} (paid to Pro Helper)`,
         ref: `earning:${settled._id}`, source: 'ADMIN',
       });
+      await netWallet(settled.helperId);
     } else {
       await postCashPaymentLedger(settled);
     }

@@ -2,6 +2,27 @@ import mongoose from 'mongoose';
 import { HELPER_APPROVAL } from '../config.js';
 
 /**
+ * One time an admin sent the application back (or turned it down), and what
+ * the helper changed before submitting it again. See lib/corrections.js.
+ */
+const correctionSchema = new mongoose.Schema(
+  {
+    kind: { type: String, enum: ['CORRECTION', 'REJECTED'], default: 'CORRECTION' },
+    reason: { type: String, default: '' },
+    askedAt: { type: Date, default: Date.now },
+    askedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    askedByName: { type: String, default: '' },
+    /** The application as it was when this was asked. */
+    before: { type: mongoose.Schema.Types.Mixed, default: {} },
+    resubmittedAt: { type: Date, default: null },
+    /** Set once it is over (approved, or asked again after an answer): `changes` is final from here. */
+    closedAt: { type: Date, default: null },
+    changes: [{ _id: false, label: String, from: String, to: String }],
+  },
+  { _id: false },
+);
+
+/**
  * Everything the matcher needs to decide whether a helper may be alerted:
  * approval, block status, online/DND, services and service area.
  */
@@ -40,6 +61,7 @@ const helperProfileSchema = new mongoose.Schema(
     submittedAt: { type: Date },
     reviewedAt: { type: Date },
     reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    corrections: { type: [correctionSchema], default: [] },
 
     // --- capability & reach ---
     services: [{ type: String, index: true }], // Service.code
@@ -81,6 +103,9 @@ const helperProfileSchema = new mongoose.Schema(
   },
   { timestamps: true },
 );
+
+/* The correction history is for admins; the helper's own app never needs the copies in it. */
+helperProfileSchema.set('toObject', { transform: (_doc, out) => { delete out.corrections; return out; } });
 
 helperProfileSchema.index({ 'serviceArea.lat': 1, 'serviceArea.lng': 1 });
 

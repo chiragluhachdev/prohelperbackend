@@ -1,6 +1,7 @@
 import { Task, TaskEvent } from '../models/index.js';
 import { ALLOWED_TRANSITIONS } from '../config.js';
 import { conflict } from './http.js';
+import { netWallet } from './money.js';
 import { refundBookingCredit, triggerFirstBookingRewards } from './referral.js';
 import { releasePromoUse } from './promo.js';
 import { getSettings } from './settings.js';
@@ -97,8 +98,11 @@ export async function transition(taskId, from, to, options = {}) {
       // Awaited, so the balances are right by the time the app reloads.
       await Promise.all([
         triggerFirstBookingRewards(task.customerId, task),
-        task.helperId ? triggerFirstBookingRewards(task.helperId, task) : Promise.resolve(),
-      ]).catch((err) => console.error('[referral] first booking rewards failed', task.code, err.message));
+        task.helperId ? triggerFirstBookingRewards(task.helperId, task) : [],
+      ]).then(async (paid) => {
+        // A bonus goes against whatever that person owes as a helper.
+        for (const userId of paid.flat()) await netWallet(userId);
+      }).catch((err) => console.error('[referral] first booking rewards failed', task.code, err.message));
     }
   }
   return task;

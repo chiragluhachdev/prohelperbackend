@@ -1,25 +1,28 @@
 import crypto from 'node:crypto';
-import { DuesPaymentRequest, LedgerEntry, RedemptionRequest, ReferralEntry } from '../models/index.js';
+import { DuesPaymentRequest, LedgerEntry, RedemptionRequest, ReferralEntry, User } from '../models/index.js';
 import { ROLES } from '../config.js';
 import { badRequest, conflict } from './http.js';
 import { newTxnId } from './ledger.js';
-import { asId, DUES_MATCH, helperBalances, openPayoutEntries, rawDues, rawPayoutDue } from './wallet.js';
+import { asId, DUES_MATCH, openPayoutEntries, rawDues, rawPayoutDue } from './wallet.js';
 import { personAccountIds, referralBalance, settleDuesFromReferral } from './referral.js';
 
 const round2 = (n) => Math.round((n || 0) * 100) / 100;
 const EPS = 0.004;
 
 /*
- * Money between a person and Pro Helper, one rule for every screen:
+ * Money between a person and Pro Helper: one wallet, one figure.
  *
- *   1. Settle first. A helper who is owed money (online jobs, admin credits)
- *      or has referral balance, and also owes Pro Helper, nets the two before
- *      anything else — payout due first, then referral balance.
- *   2. Then only one direction is left: they pay what is still owed (UPI), or
- *      withdraw what is still theirs (payout due + referral balance) to UPI.
+ *   balance = what Pro Helper owes them (online jobs, admin credits, jobs where
+ *             Pro Helper gave the customer more than its own share)
+ *           + their bonuses (referral rewards and joining bonuses)
+ *           − what they owe Pro Helper (its share of cash they collected)
+ *
+ * Above zero they can withdraw it; below zero they pay it. Nobody has to
+ * "settle up": the two sides are netted here as soon as money moves
+ * (`netWallet`), so the books never show someone both owing and being owed.
  *
  * Customers and partners only ever have referral balance, so for them it is
- * just step 2: withdraw.
+ * just a balance to withdraw.
  */
 
 /** Dues payments a helper has reported that an admin has not looked at yet. */
@@ -37,15 +40,38 @@ export async function pendingWithdrawals(user) {
 }
 
 /**
+ * The two sides of a helper's wallet, netted: what Pro Helper owes them pays
+ * off what they owe first, then their bonuses do.
+ */
+function netSides({ payout, owed, referral }) {
+  const fromPayout = round2(Math.max(0, Math.min(payout, owed)));
+  const fromReferral = round2(Math.max(0, Math.min(referral, owed - fromPayout)));
+  return {
+    fromPayout,
+    fromReferral,
+    payoutDue: round2(payout - fromPayout),
+    referral: round2(referral - fromReferral),
+    owed: round2(owed - fromPayout - fromReferral),
+  };
+}
+
+async function walletSides(helperId) {
+  const [payout, owed, referral] = await Promise.all([rawPayoutDue(helperId), rawDues(helperId), referralBalance(helperId)]);
+  return { payout, owed, referral };
+}
+
+/**
  * Where someone stands and what they can do next:
- *   next = SETTLE | PAY | WITHDRAW | WAIT | NONE
+ *   next = PAY | WITHDRAW | WAIT | NONE
+ * `balance` is the one figure their wallet shows, negative when they owe.
  */
 export async function moneyPosition(user) {
-  const referral = await referralBalance(user._id);
   const pendingWithdrawal = round2((await pendingWithdrawals(user)).reduce((t, r) => t + r.amount, 0));
 
   if (user.role !== ROLES.HELPER) {
+    const referral = await referralBalance(user._id);
     return {
+      balance: referral,
       referralBalance: referral,
       payoutDue: 0,
       owed: 0,
@@ -53,41 +79,37 @@ export async function moneyPosition(user) {
       pendingWithdrawal,
       settle: null,
       payable: 0,
-      withdrawable: referral,
+      withdrawable: Math.max(0, referral),
       next: referral > 0 ? 'WITHDRAW' : 'NONE',
     };
   }
 
-  const [{ payoutDue, owedToPlatform: owed }, pendingPayment] = await Promise.all([
-    helperBalances(user._id),
-    pendingDuesPayments(user._id),
-  ]);
-  // What they already said they paid is not settled again.
-  const toSettle = Math.max(0, round2(owed - pendingPayment));
-  const fromPayout = round2(Math.min(payoutDue, toSettle));
-  const fromReferral = round2(Math.min(referral, toSettle - fromPayout));
-  const total = round2(fromPayout + fromReferral);
-  const settle = total > 0
-    ? {
-        fromPayout,
-        fromReferral,
-        total,
-        owedAfter: round2(owed - total),
-        payoutAfter: round2(payoutDue - fromPayout),
-        referralAfter: round2(referral - fromReferral),
-      }
-    : null;
-  // Nothing comes out while anything is owed — not even what is waiting on a check.
-  const withdrawable = owed > 0 ? 0 : round2(payoutDue + referral);
-  const payable = settle ? 0 : toSettle;
+  const [sides, pendingPayment] = await Promise.all([walletSides(user._id), pendingDuesPayments(user._id)]);
+  // Added up from the raw sides, so it is right even in the instant a netting is being written.
+  const balance = round2(sides.payout + sides.referral - sides.owed);
+  const net = netSides(sides);
+  const withdrawable = Math.max(0, balance);
+  // What they have already said they paid is not asked for again.
+  const payable = Math.max(0, round2(-balance - pendingPayment));
 
   let next = 'NONE';
-  if (settle) next = 'SETTLE';
+  if (withdrawable > 0) next = 'WITHDRAW';
   else if (payable > 0) next = 'PAY';
-  else if (owed > 0) next = 'WAIT';
-  else if (withdrawable > 0) next = 'WITHDRAW';
+  else if (balance < 0) next = 'WAIT';
 
-  return { referralBalance: referral, payoutDue, owed, pendingPayment, pendingWithdrawal, settle, payable, withdrawable, next };
+  return {
+    balance,
+    referralBalance: Math.max(0, net.referral),
+    payoutDue: Math.max(0, net.payoutDue),
+    owed: Math.max(0, net.owed),
+    pendingPayment,
+    pendingWithdrawal,
+    // Always netted already. Older app builds show a "Settle up" step only when this is set.
+    settle: null,
+    payable,
+    withdrawable,
+    next,
+  };
 }
 
 /**
@@ -110,23 +132,24 @@ export async function closeIfSquare(userId) {
 }
 
 /**
- * Helpers: net what Pro Helper owes them against what they owe Pro Helper —
- * payout due first, then referral balance. Each pair of rows is written,
- * checked, and undone together if two taps raced.
+ * Write a helper's two sides off against each other — what Pro Helper owes
+ * them first, then their bonuses. Each pair of rows is written, checked, and
+ * undone together if two requests raced.
  */
 export async function settleUp(helper) {
   if (helper.role !== ROLES.HELPER) throw badRequest('Only helpers have dues to settle.', 'NOT_A_HELPER');
-  const before = await moneyPosition(helper);
-  if (!before.settle) {
+  const sides = await walletSides(helper._id);
+  const plan = netSides(sides);
+  if (!(plan.fromPayout > 0 || plan.fromReferral > 0)) {
     throw conflict(
-      before.owed <= 0 ? 'You do not owe Pro Helper anything right now.' : 'There is nothing to settle it with.',
-      before.owed <= 0 ? 'NOTHING_OWED' : 'NOTHING_TO_SETTLE',
+      sides.owed <= 0 ? 'You do not owe Pro Helper anything right now.' : 'There is nothing to settle it with.',
+      sides.owed <= 0 ? 'NOTHING_OWED' : 'NOTHING_TO_SETTLE',
     );
   }
 
   let fromPayout = 0;
-  if (before.settle.fromPayout > 0) {
-    const amount = before.settle.fromPayout;
+  if (plan.fromPayout > 0) {
+    const amount = plan.fromPayout;
     const id = crypto.randomUUID();
     const dues = await LedgerEntry.create({
       userId: helper._id, type: 'DUES_PAYMENT', direction: 'CREDIT', amount,
@@ -153,8 +176,8 @@ export async function settleUp(helper) {
   }
 
   let fromReferral = 0;
-  if (before.settle.fromReferral > 0) {
-    const result = await settleDuesFromReferral(helper, { max: before.settle.fromReferral });
+  if (plan.fromReferral > 0) {
+    const result = await settleDuesFromReferral(helper, { max: plan.fromReferral });
     fromReferral = result.settled;
   }
 
@@ -169,6 +192,33 @@ export async function settleUp(helper) {
     referralBalance: position.referralBalance,
     owedToPlatform: position.owed,
   };
+}
+
+/**
+ * Net a person's wallet after money has moved. Give it any of their accounts;
+ * it finds the helper one (bonuses belong to the person, dues to the helper).
+ * Never throws: the balance shown is added up from both sides either way, and
+ * the next money movement, or opening the wallet, nets whatever is left.
+ */
+export async function netWallet(userOrId) {
+  try {
+    const helper = await User.findOne({ _id: { $in: await personAccountIds(userOrId) }, role: ROLES.HELPER });
+    if (!helper) return;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if ((await rawDues(helper._id)) <= 0) return;
+      try {
+        await settleUp(helper);
+        return;
+      } catch (err) {
+        if (err?.code === 'NOTHING_OWED' || err?.code === 'NOTHING_TO_SETTLE') return;
+        // Another request was netting at the same moment; let it finish, then look again.
+        if (attempt === 2) throw err;
+        await new Promise((r) => setTimeout(r, 60 + Math.random() * 120));
+      }
+    }
+  } catch (err) {
+    console.error('[wallet] netting failed', err.message);
+  }
 }
 
 /** A UPI ID: name@bank, nothing else. */
@@ -190,14 +240,11 @@ export async function requestWithdrawal(user, { amount: rawAmount, upiId, paymen
   if (upiId !== undefined && !upi) throw badRequest('Enter a valid UPI ID, like name@okaxis.', 'INVALID_UPI');
   if (!details) throw badRequest('Enter the UPI ID to send it to.', 'INVALID_DETAILS');
 
+  // Whatever they owe comes off first, so only money that is really theirs goes out.
+  await netWallet(user);
   const position = await moneyPosition(user);
   if (position.owed > 0) {
-    throw conflict(
-      position.settle
-        ? 'Settle what you owe Pro Helper first — then you can withdraw what is left.'
-        : `You owe Pro Helper ₹${position.owed}. Pay it first, then you can withdraw.`,
-      'SETTLE_FIRST',
-    );
+    throw conflict(`You owe Pro Helper ₹${position.owed}. Pay it first, then you can withdraw.`, 'PAY_FIRST');
   }
   if (amount > position.withdrawable + EPS) {
     throw conflict(`You can withdraw up to ₹${position.withdrawable}.`, 'INSUFFICIENT_BALANCE');
@@ -283,6 +330,8 @@ export async function resolveWithdrawal(request, { status, reason = '' }) {
       if (err?.code !== 11000) throw err; // already returned
     }
   }
+  // They may owe something by now; the returned money goes against it.
+  await netWallet(request.userId);
 }
 
 export function publicWithdrawal(r) {

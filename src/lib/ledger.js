@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { LedgerEntry } from '../models/index.js';
 import { istDayStart, istWeekStart } from './time.js';
+import { EARNED_ADJUSTMENT } from './wallet.js';
 
 /** The id a transaction is known by outside the database (UC-C35). */
 export const newTxnId = () => `TXN-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -50,7 +51,7 @@ export async function earningsSummary(userId) {
   // Earnings are jobs and admin adjustments. A PAYOUT is money moving, not
   // earning: it counts as paid out only once Pro Helper has really sent it.
   const [agg] = await LedgerEntry.aggregate([
-    { $match: { userId, type: { $in: ['JOB_EARNING', 'ADJUSTMENT', 'PAYOUT'] }, status: { $ne: 'REVERSED' } } },
+    { $match: { userId, $or: [{ type: { $in: ['JOB_EARNING', 'PAYOUT'] } }, EARNED_ADJUSTMENT], status: { $ne: 'REVERSED' } } },
     {
       $group: {
         _id: null,

@@ -1,5 +1,6 @@
 import { JobRequest, Notification, User } from '../models/index.js';
-import { sendDataPush } from './fcm.js';
+import { ROLES } from '../config.js';
+import { JOB_TTL, sendDataPush } from './fcm.js';
 
 /**
  * The notifications that also go to the phone as a push.
@@ -24,11 +25,43 @@ const PUSHED = new Set([
   'NEW_SERVICE',
 ]);
 
+const MINUTE = 60 * 1000;
+/**
+ * How long a push keeps trying a phone that is off or out of signal. A job
+ * request is gone in a minute and a code soon after; everything else is still
+ * news when the phone comes back, so it waits three days. (Every push used to
+ * give up after the job alert's one minute.)
+ */
+const PUSH_TTL = {
+  JOB_REQUEST: JOB_TTL,
+  COMPLETION_OTP: 15 * MINUTE,
+  HELPER_ON_THE_WAY: 60 * MINUTE,
+  HELPER_ARRIVED: 30 * MINUTE,
+};
+const DEFAULT_TTL = 3 * 24 * 60 * MINUTE;
+
+/** Only useful while the app is open as this very account: they come with a button that acts as it. */
+const THIS_ROLE_ONLY = new Set(['JOB_REQUEST', 'NEW_SERVICE']);
+
+/**
+ * The phones to reach. A phone is registered to one account at a time, so
+ * someone waiting for approval as a helper while using the app as a customer
+ * has it under their customer account: look there before giving up on them.
+ */
+async function pushTokens(userIds, type) {
+  const users = await User.find({ _id: { $in: userIds } }).select('fcmToken phone').lean();
+  const tokens = users.map((u) => u.fcmToken).filter(Boolean);
+  const missing = THIS_ROLE_ONLY.has(type) ? [] : users.filter((u) => !u.fcmToken && u.phone).map((u) => u.phone);
+  if (!missing.length) return tokens;
+  const others = await User.find({ phone: { $in: missing }, role: { $ne: ROLES.ADMIN }, fcmToken: { $ne: null } }).select('fcmToken').lean();
+  return [...tokens, ...others.map((u) => u.fcmToken)];
+}
+
 async function pushTo(userIds, type, title, body, data) {
   if (!PUSHED.has(type)) return;
-  const users = await User.find({ _id: { $in: userIds }, fcmToken: { $ne: null } }).select('fcmToken').lean();
+  const tokens = await pushTokens(userIds, type);
   // One batched call: sending in turn would delay the last phone by every send before it.
-  await sendDataPush(users.map((u) => u.fcmToken), { type, title, body, ...data }).catch((err) =>
+  await sendDataPush(tokens, { type, title, body, ...data }, { ttl: PUSH_TTL[type] ?? DEFAULT_TTL }).catch((err) =>
     console.error('[notify] push failed', err.message),
   );
 }

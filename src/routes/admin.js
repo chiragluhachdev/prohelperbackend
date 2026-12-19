@@ -20,7 +20,8 @@ import { newTxnId, postEntry, publicEntry } from '../lib/ledger.js';
 import { normaliseOptions } from '../lib/serviceOptions.js';
 import { documentUrl, upload, uploadBuffer } from '../lib/cloudinary.js';
 import { DUES_MATCH, PAYOUT_MATCH, PAYOUT_STAGES, SIGNED_DUES, SIGNED_PAYOUT, helperEarnings, openPayoutEntries } from '../lib/wallet.js';
-import { closeIfSquare, publicWithdrawal, resolveWithdrawal } from '../lib/money.js';
+import { closeIfSquare, moneyPosition, netWallet, publicWithdrawal, resolveWithdrawal } from '../lib/money.js';
+import { correctionHistory, correctionState, finishCorrections, openCorrection } from '../lib/corrections.js';
 import { adminSetStatus, assignHelper } from '../lib/adminBooking.js';
 import { announceServices } from '../lib/announce.js';
 import { publicPayment } from '../lib/payments.js';
@@ -297,12 +298,22 @@ router.get(
     const profiles = await HelperProfile.find(profileFilter).lean();
     const byUser = new Map(profiles.map((p) => [String(p.userId), p]));
 
-    const counts = { DRAFT: 0, PENDING_VERIFICATION: 0, APPROVED: 0, REJECTED: 0, BLOCKED: 0 };
+    const counts = { DRAFT: 0, CORRECTION: 0, PENDING_VERIFICATION: 0, APPROVED: 0, REJECTED: 0, BLOCKED: 0 };
+    /** Sent back to the helper to fix, and still with them. They are drafts again, but not new ones. */
+    const withHelper = (p) => p.approvalStatus === HELPER_APPROVAL.DRAFT && correctionState(p) === 'WAITING';
     for (const p of profiles) counts[p.approvalStatus] = (counts[p.approvalStatus] || 0) + 1;
+    counts.CORRECTION = profiles.filter(withHelper).length;
+    counts.DRAFT -= counts.CORRECTION;
     counts.BLOCKED = users.filter((u) => u.status === 'blocked' && byUser.has(String(u._id))).length;
 
-    const inTab = (u) =>
-      !status || (status === 'BLOCKED' ? u.status === 'blocked' : byUser.get(String(u._id)).approvalStatus === status);
+    const inTab = (u) => {
+      const p = byUser.get(String(u._id));
+      if (!status) return true;
+      if (status === 'BLOCKED') return u.status === 'blocked';
+      if (status === 'CORRECTION') return withHelper(p);
+      if (withHelper(p)) return false; // in its own tab, not among first-time drafts
+      return p.approvalStatus === status;
+    };
     const rows = users
       .filter((u) => byUser.has(String(u._id)) && inTab(u))
       .map((u) => {
@@ -314,6 +325,7 @@ router.get(
           photoUrl: u.photoUrl,
           accountStatus: u.status,
           approvalStatus: p.approvalStatus,
+          correction: correctionState(p),
           kycStatus: p.kycStatus,
           services: p.services,
           serviceArea: p.serviceArea,
@@ -380,7 +392,9 @@ router.get(
         blockReason: user.blockReason, createdAt: user.createdAt,
         referral: await referralSummary(user),
       },
-      profile,
+      profile: profile ? { ...profile, corrections: undefined } : profile,
+      // What was asked of them, whether they have sent it back, and what they changed.
+      corrections: profile ? await correctionHistory(user, profile) : [],
       // KYC files are private: an admin gets a link that works for a few minutes (UC-C25).
       documents: documents.map((d) => ({ ...d, url: documentUrl(d, 900) })),
       tasks: tasks.map(adminTask),
@@ -391,6 +405,8 @@ router.get(
       earnings: Object.fromEntries(ledger.map((l) => [l._id, Math.round(l.total * 100) / 100])),
       // UC-C26 — the same figures the helper sees in their own app.
       money: await helperEarnings(user._id),
+      // The one figure at the top of their wallet: + theirs to withdraw, − theirs to pay.
+      wallet: await moneyPosition(user),
       ledger: (await LedgerEntry.find({ userId: user._id }).populate('taskId', 'code').sort({ createdAt: -1 }).limit(50).lean()).map(publicEntry),
     });
   }),
@@ -407,6 +423,7 @@ router.post(
     }
 
     const before = { approvalStatus: profile.approvalStatus };
+    await finishCorrections(profile, await User.findById(profile.userId));
     profile.approvalStatus = HELPER_APPROVAL.APPROVED;
     profile.rejectionReason = '';
     profile.reviewedAt = new Date();
@@ -441,6 +458,7 @@ router.post(
     if (!profile) throw notFound('Helper not found.');
 
     const before = { approvalStatus: profile.approvalStatus };
+    await openCorrection(profile, await User.findById(profile.userId), { kind: 'REJECTED', reason, admin: req.user });
     profile.approvalStatus = HELPER_APPROVAL.REJECTED;
     profile.rejectionReason = reason;
     profile.reviewedAt = new Date();
@@ -476,6 +494,7 @@ router.post(
     }
 
     const before = { approvalStatus: profile.approvalStatus };
+    await openCorrection(profile, await User.findById(profile.userId), { reason, admin: req.user });
     profile.approvalStatus = HELPER_APPROVAL.DRAFT;
     profile.rejectionReason = reason;
     profile.reviewedAt = new Date();
@@ -1863,6 +1882,7 @@ router.post(
       userId: helper._id, type: 'ADJUSTMENT', direction, amount,
       note, source: 'ADMIN', ref: `adjustment:${helper._id}:${Date.now()}`,
     });
+    await netWallet(helper._id);
 
     await notify(helper._id, 'ADJUSTMENT_POSTED',
       direction === 'CREDIT' ? 'Money added to your account' : 'Deduction from your account',
@@ -2773,7 +2793,7 @@ router.get(
       DuesPaymentRequest.find(filter)
         .populate('helperId', 'name phone')
         .populate('processedBy', 'name')
-        .sort({ status: 1, createdAt: -1 })
+        .sort({ createdAt: -1 })
         .skip(pg.skip)
         .limit(pg.limit)
         .lean(),
@@ -2857,7 +2877,7 @@ router.put(
 
       if (status === 'APPROVED') {
         await notify(request.helperId, 'DUES_PAYMENT_APPROVED', 'Payment received',
-          `₹${round(paid + extra)} received.${paid > 0 ? ` ₹${paid} has been taken off what you owe Pro Helper.` : ''}${extra > 0 ? ` ₹${extra} was more than you owed — Pro Helper owes it back to you.` : ''}${owedAfter > 0 ? ` You still owe ₹${owedAfter}.` : ' You are all clear.'}`,
+          `₹${round(paid + extra)} received.${paid > 0 ? ` ₹${paid} has been taken off what you owe Pro Helper.` : ''}${extra > 0 ? ` The extra ₹${extra} is in your wallet — you can withdraw it.` : ''}${owedAfter > 0 ? ` You still owe ₹${owedAfter}.` : ' You are all clear.'}`,
           { amount: String(round(paid + extra)), owed: String(owedAfter ?? 0), extra: String(extra) });
       } else {
         await notify(request.helperId, 'DUES_PAYMENT_REJECTED', 'Payment not confirmed',

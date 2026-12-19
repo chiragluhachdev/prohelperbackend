@@ -10,6 +10,7 @@ import { handlePaymentCallback } from '../lib/payments.js';
 import { activeLocalities, detectLocality, pricedForLocality, publicLocality } from '../lib/localities.js';
 import { reverseGeocode, searchPlaces } from '../lib/geocode.js';
 import { notifyAdmins } from '../lib/accounts.js';
+import { withAddedServices } from '../lib/announce.js';
 
 const router = Router();
 
@@ -166,7 +167,7 @@ router.get(
       Notification.find({ userId: req.user._id }).sort({ createdAt: -1 }).limit(50).lean(),
       Notification.countDocuments({ userId: req.user._id, readAt: null }),
     ]);
-    res.json({ notifications, unread });
+    res.json({ notifications: await withAddedServices(req.user, notifications), unread });
   }),
 );
 

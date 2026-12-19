@@ -3,12 +3,16 @@ import { Router } from 'express';
 import { istDayStart } from '../lib/time.js';
 import { distanceKm as distanceKm_ } from '../lib/geo.js';
 import { duesStatus } from '../lib/dues.js';
-import { moneyPosition, settleUp } from '../lib/money.js';
+import { moneyPosition, netWallet, settleUp } from '../lib/money.js';
+import { bonusTotal, walletBook } from '../lib/walletBook.js';
+import { answerCorrections } from '../lib/corrections.js';
+import { servicesLeftToAdd } from '../lib/announce.js';
 import { postCashPaymentLedger } from '../lib/adminBooking.js';
 import { DuesPaymentRequest } from '../models/index.js';
 import { markSignupComplete } from '../lib/signup.js';
+import { notifyAdmins } from '../lib/accounts.js';
 import {
-  HelperDocument, HelperProfile, JobRequest, LedgerEntry,
+  HelperDocument, HelperProfile, JobRequest, LedgerEntry, Notification,
   Rating, Service, Task, TaskEvent, User,
 } from '../models/index.js';
 import { ROLES, TASK_STATUS, HELPER_APPROVAL } from '../config.js';
@@ -308,6 +312,12 @@ router.post(
     const before = new Set(req.profile.services || []);
     req.profile.services = [...before, ...valid.map((s) => s.code).filter((c) => !before.has(c))];
     await req.profile.save();
+    // Answered, wherever they tapped it: the "new service" news is no longer unread.
+    const news = await Notification.find({ userId: req.user._id, type: 'NEW_SERVICE', readAt: null }).select('data').lean();
+    const answered = news.filter((n) => servicesLeftToAdd(n, req.profile.services).length === 0);
+    if (answered.length) {
+      await Notification.updateMany({ _id: { $in: answered.map((n) => n._id) } }, { $set: { readAt: new Date() } });
+    }
     res.json({ added: valid.filter((s) => !before.has(s.code)).map((s) => s.name), profile: req.profile.toObject() });
   }),
 );
@@ -383,12 +393,18 @@ router.post(
     req.profile.approvalStatus = HELPER_APPROVAL.PENDING_VERIFICATION;
     req.profile.submittedAt = new Date();
     req.profile.rejectionReason = '';
+    const corrected = answerCorrections(req.profile);
     await req.profile.save();
     // Submitting the application is what makes the account real (see lib/signup.js).
     await markSignupComplete(req.user._id);
 
     await notify(req.user._id, 'KYC_SUBMITTED', 'Profile submitted',
       'Our team is reviewing your details. You will be notified once approved.');
+    if (corrected) {
+      await notifyAdmins('APPLICATION_RESUBMITTED', 'Correction sent back',
+        `${req.user.name || 'A helper'} has corrected their application and submitted it again.`,
+        { userId: String(req.user._id), role: ROLES.HELPER });
+    }
 
     res.json({ profile: req.profile.toObject() });
   }),
@@ -1034,21 +1050,23 @@ router.get(
 /* ----------------------------------------------------------------- earnings */
 
 /**
- * GET /api/helper/wallet — the wallet statement: every paid booking as its
- * lines (money in, commission and fees out), the net of all of them, and the
- * helper's current balance with the platform.
+ * GET /api/helper/wallet — the wallet: one current amount, and every booking,
+ * bonus, withdrawal and payment with the balance after it (`wallet`). The rest
+ * is the older line-by-line statement, for app builds already installed.
  */
 router.get(
   '/wallet',
   wrap(async (req, res) => {
-    const [statement, position] = await Promise.all([walletStatement(req.user._id), moneyPosition(req.user)]);
-    res.json({ ...statement, position });
+    await netWallet(req.user);
+    const position = await moneyPosition(req.user);
+    const [statement, wallet] = await Promise.all([walletStatement(req.user._id), walletBook(req.user, { position })]);
+    res.json({ ...statement, position, wallet });
   }),
 );
 
 /**
- * POST /api/helper/settle-up — net what Pro Helper owes them (and their
- * referral balance) against what they owe, before paying or withdrawing.
+ * POST /api/helper/settle-up — net the two sides of the wallet. It happens by
+ * itself now; kept for app builds that still have a "Settle up" button.
  */
 router.post(
   '/settle-up',
@@ -1079,6 +1097,7 @@ router.get(
   '/dues',
   wrap(async (req, res) => {
     const settings = await getSettings();
+    await netWallet(req.user);
     const [status, requests, position] = await Promise.all([
       duesStatus(req.user._id, settings),
       DuesPaymentRequest.find({ helperId: req.user._id }).sort({ createdAt: -1 }).limit(30).lean(),
@@ -1087,11 +1106,12 @@ router.get(
     const pending = round2(requests.filter((r) => r.status === 'PENDING').reduce((t, r) => t + r.amount, 0));
     res.json({
       ...status,
+      // How far below zero the wallet is.
+      owed: position.owed,
       pending,
       // What they can still report as paid: owed, less what is already waiting.
-      payable: Math.max(0, round2(status.owed - pending)),
-      // Money Pro Helper owes them, or referral balance, is used up before they pay.
-      mustSettle: Boolean(position.settle),
+      payable: position.payable,
+      mustSettle: false,
       position,
       upiId: settings.dues_upi_id || '',
       upiName: settings.dues_upi_name || 'Pro Helper',
@@ -1113,22 +1133,18 @@ router.post(
     const method = 'UPI';
     const reference = String(req.body.reference || '').trim().slice(0, 60);
     if (!(amount > 0)) throw badRequest('Enter the amount you paid.', 'INVALID_AMOUNT');
-    const position = await moneyPosition(req.user);
-    if (position.settle) {
-      throw conflict('Settle up first: what Pro Helper owes you and your referral balance come off your dues before you pay.', 'SETTLE_FIRST');
-    }
     if (method === 'UPI' && reference.length < 4) {
       throw badRequest('Enter the UPI transaction ID (UTR) from your payment app.', 'REFERENCE_REQUIRED');
     }
 
-    const { owed } = await duesStatus(req.user._id, await getSettings());
-    const waiting = await DuesPaymentRequest.find({ helperId: req.user._id, status: 'PENDING' }).select('amount reference').lean();
-    const pending = round2(waiting.reduce((t, r) => t + r.amount, 0));
+    await netWallet(req.user);
+    const { owed, pendingPayment, payable } = await moneyPosition(req.user);
+    const waiting = await DuesPaymentRequest.find({ helperId: req.user._id, status: 'PENDING' }).select('reference').lean();
     if (owed <= 0) throw conflict('You do not owe Pro Helper anything right now.', 'NOTHING_OWED');
-    if (amount > round2(owed - pending)) {
+    if (amount > payable) {
       throw badRequest(
-        pending > 0
-          ? `You owe ₹${owed} and ₹${pending} is already waiting to be confirmed, so you can report up to ₹${round2(owed - pending)}.`
+        pendingPayment > 0
+          ? `You owe ₹${owed} and ₹${pendingPayment} is already waiting to be confirmed, so you can report up to ₹${payable}.`
           : `You owe ₹${owed} — you cannot report more than that.`,
         'AMOUNT_TOO_HIGH',
       );
@@ -1146,6 +1162,7 @@ router.post(
 router.get(
   '/earnings',
   wrap(async (req, res) => {
+    await netWallet(req.user);
     const [summary, entries, balances, earnings, position] = await Promise.all([
       earningsSummary(req.user._id),
       LedgerEntry.find({ userId: req.user._id })
@@ -1169,6 +1186,7 @@ router.get(
         balance: balances.balance,
         // UC-C26 — the full picture, every figure straight off the records.
         ...earnings,
+        bonus: await bonusTotal(req.user),
       },
       entries: entries.map((e) => ({
         id: String(e._id),
