@@ -16,6 +16,7 @@ import {
   AuditLog,
   Otp,
   RedemptionRequest,
+  DuesPaymentRequest,
   Rejection,
   Payment,
   PaymentEvent,
@@ -41,8 +42,10 @@ import { CLOUDINARY_ENABLED } from '../config.js';
  * Kept: admin accounts, services, categories, localities and their price
  * history, settings, promo codes (with their rules), and the admin audit log.
  *
- * Everything removed is first written to backups/<timestamp>/ as JSON.
+ * Everything removed is first written to backups/<timestamp>/ as JSON. The
+ * Cloudinary files are not backed up: pass --keep-files to leave them alone.
  */
+const KEEP_FILES = process.argv.includes('--keep-files');
 
 async function clearDb() {
   await connectDb();
@@ -69,6 +72,7 @@ async function clearDb() {
     { name: 'notifications', model: Notification },
     { name: 'otps', model: Otp },
     { name: 'redemptionrequests', model: RedemptionRequest },
+    { name: 'duespaymentrequests', model: DuesPaymentRequest },
     { name: 'rejections', model: Rejection },
     { name: 'payments', model: Payment },
     { name: 'paymentevents', model: PaymentEvent },
@@ -99,12 +103,14 @@ async function clearDb() {
   await PromoCode.updateMany({}, { $set: { customerIds: [] } });
   console.log('[clear-db] Cleared promo customer lists (rules kept).');
 
-  // Referral codes start again at 001.
-  await Counter.deleteOne({ _id: 'referral_code' });
+  // Referral codes start again at 00001, for every prefix (HIM, JUN…).
+  await Counter.deleteMany({ _id: /^referral_code(:|$)/ });
   console.log('[clear-db] Referral code numbering reset.');
 
   // Profile photos and KYC documents belonged to the people just removed.
-  if (CLOUDINARY_ENABLED) {
+  if (KEEP_FILES) {
+    console.log('[clear-db] Cloudinary files left in place (--keep-files).');
+  } else if (CLOUDINARY_ENABLED) {
     for (const prefix of ['prohelper/customers', 'prohelper/helpers', 'prohelper/partners', 'prohelper/kyc']) {
       for (const resource_type of ['image', 'raw']) {
         for (const type of ['upload', 'authenticated']) {
